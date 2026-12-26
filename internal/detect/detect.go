@@ -64,6 +64,8 @@ func DefaultRules(canaries []string) []Rule {
 			title: "Force brute sur l'interface Proxmox", match: authFail("proxmox")},
 		{Name: "samba-bruteforce", Threshold: 10, Window: 5 * m, Ban: 4 * h, Severity: warn, Local: crit,
 			title: "Force brute Samba", match: authFail("samba")},
+		{Name: "web-bruteforce", Threshold: 5, Window: 5 * m, Severity: warn, Local: warn,
+			title: "Force brute sur l'interface IDSLite", match: authFail("web")},
 		{Name: "sudo-failure", Threshold: 1, Window: m, Severity: warn, Local: warn,
 			title: "Échec sudo", match: authFail("sudo")},
 		{Name: "http-bruteforce", Threshold: 10, Window: 5 * m, Ban: 4 * h, Severity: warn, Local: warn,

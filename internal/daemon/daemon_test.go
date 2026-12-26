@@ -6,7 +6,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,7 +31,7 @@ func freePort(t *testing.T) string {
 // TestEndToEnd suit une attaque du log de Caddy jusqu'au blocage, à la
 // notification et au redémarrage.
 func TestEndToEnd(t *testing.T) {
-	dir, check, syslogAddr := t.TempDir(), freePort(t), freePort(t)
+	dir, check, syslogAddr, ui := t.TempDir(), freePort(t), freePort(t), freePort(t)
 	messages := make(chan string, 10)
 	hook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
@@ -43,8 +45,9 @@ sources:
   files: [{path: %[1]s/access.log, format: caddy}]
   syslog: {listen: "%[2]s", allow_from: [127.0.0.1]}
 blocking: {enabled: true, listen: "%[3]s"}
+web: {enabled: true, listen: "%[5]s", password: "un-mot-de-passe-long"}
 notify: {min_severity: info, webhook: {url: "%[4]s"}}
-`, dir, syslogAddr, check, hook.URL)))
+`, dir, syslogAddr, check, hook.URL, ui)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,10 +129,45 @@ notify: {min_severity: info, webhook: {url: "%[4]s"}}
 		fmt.Fprint(conn, "<30>Dec 26 13:00:00 pve pvedaemon[9]: authentication failure; rhost=::ffff:192.168.8.5 user=root@pam msg=x")
 	}
 	expect("Proxmox [pve]", "critical", `192.168.8.5\n`)
+
+	// Interface web : force brute signalée, puis déblocage après connexion.
+	browser := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	browser.Jar, _ = cookiejar.New(nil)
+	post := func(path, key, value string) int {
+		resp, err := browser.PostForm("http://"+ui+path, url.Values{key: {value}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for range 5 {
+		post("/login", "password", "faux")
+	}
+	expect("interface IDSLite", "127.0.0.1")
+	if c := post("/api/unban", "ip", "203.0.113.7"); c != 401 {
+		t.Errorf("déblocage sans mot de passe : %d", c)
+	}
+	if c := post("/login", "password", "un-mot-de-passe-long"); c != 303 {
+		t.Fatalf("connexion : %d", c)
+	}
+	expect("RÉUSSIE après une force brute")
+	expect("nouvelle adresse")
+	if c := post("/api/unban", "ip", "203.0.113.7"); c != 200 || status("203.0.113.7") != 200 {
+		t.Errorf("déblocage : %d", c)
+	}
+	line = strings.ReplaceAll(line, "203.0.113.7", "203.0.113.70")
+	f, err := os.OpenFile(filepath.Join(dir, "access.log"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(line)
+	f.Close()
+	expect("203.0.113.70 (bloquée)")
 	stop()
 
 	defer start()()
-	if status("203.0.113.7") != 403 {
-		t.Error("blocage perdu au redémarrage")
+	if status("203.0.113.70") != 403 || status("203.0.113.7") != 200 {
+		t.Error("blocages mal rétablis au redémarrage")
 	}
 }

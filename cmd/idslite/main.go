@@ -79,8 +79,8 @@ func command(path string, args []string) error {
 		}
 		return daemon.Run(ctx, cfg)
 	case "check-config":
-		if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 && len(cfg.Notifier().Targets) > 0 {
-			fmt.Println("Attention : ce fichier peut contenir des jetons, le protéger avec chmod 600.")
+		if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 && (len(cfg.Notifier().Targets) > 0 || cfg.Web.Password != "") {
+			fmt.Println("Attention : ce fichier contient des secrets, le protéger avec chmod 600.")
 		}
 		fmt.Println("Configuration valide.")
 		return nil

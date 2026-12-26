@@ -9,7 +9,7 @@ services:
     volumes:
       - ./config.yaml:/etc/idslite/config.yaml:ro
       - data:/var/lib/idslite
-      - check:/run/idslite-check # shared with Caddy for blocking
+      - check:/run/idslite-check # shared with Caddy for blocking and the web interface
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /:/host:ro,rslave # logs, system files and programs of the host
 

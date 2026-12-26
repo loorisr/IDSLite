@@ -27,6 +27,7 @@ import (
 	"github.com/loorisr/idslite/internal/source"
 	"github.com/loorisr/idslite/internal/store"
 	"github.com/loorisr/idslite/internal/watch"
+	"github.com/loorisr/idslite/internal/web"
 )
 
 const maxSenders = 64
@@ -34,6 +35,7 @@ const maxSenders = 64
 type sourceStat struct {
 	lines int // depuis le dernier résumé
 	last  time.Time
+	host  string // nom annoncé par la machine, en syslog
 }
 
 type Daemon struct {
@@ -146,6 +148,13 @@ func Run(ctx context.Context, cfg *config.Config) error {
 			run(func() { d.bans.Refresh(ctx, cfg.StateDir, cfg.Blocking.Lists, d.setHealth("listes publiques")) })
 		}
 	}
+	if cfg.Web.Enabled {
+		l, err := listen(cfg.Web.Listen)
+		if err != nil {
+			return fmt.Errorf("interface web : %w", err)
+		}
+		run(func() { serve(ctx, l, d.web().Handler()) })
+	}
 	admin, err := listenUnix(cfg.Socket, 0o600)
 	if err != nil {
 		return err
@@ -185,7 +194,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 // contrôle avec un conteneur Caddy sans passer par le réseau.
 func listen(addr string) (net.Listener, error) {
 	if p, ok := strings.CutPrefix(addr, "unix:"); ok {
-		return listenUnix(p, 0o666) // ne répond que oui ou non pour une adresse IP
+		return listenUnix(p, 0o666) // le contrôle ne dit que oui ou non, l'interface demande un mot de passe
 	}
 	return net.Listen("tcp", addr)
 }
@@ -203,7 +212,7 @@ func listenUnix(path string, mode os.FileMode) (net.Listener, error) {
 }
 
 func serve(ctx context.Context, l net.Listener, h http.Handler) {
-	s := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
+	s := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 	go func() { <-ctx.Done(); s.Close() }()
 	if err := s.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("serveur arrêté", "addr", l.Addr(), "err", err)
@@ -302,7 +311,13 @@ func (d *Daemon) syslog(from netip.Addr, line string) {
 		if host == "" {
 			host = from.String()
 		}
-		d.message(event.Clean(host, 64), tag, msg)
+		host = event.Clean(host, 64)
+		d.mu.Lock()
+		if s := d.stats["syslog "+k]; s != nil {
+			s.host = host
+		}
+		d.mu.Unlock()
+		d.message(host, tag, msg)
 	}
 }
 
@@ -444,6 +459,49 @@ func sortedKeys[V any](m map[string]V) []string {
 	return out
 }
 
+// unban débloque une adresse et explique si elle reste refusée.
+func (d *Daemon) unban(ip netip.Addr) (string, error) {
+	if !d.bans.Remove(ip) {
+		return "", errors.New("adresse non bloquée par IDSLite")
+	}
+	msg := event.Key(ip).String() + " débloquée"
+	if d.bans.Blocked(ip) {
+		msg += ", mais toujours refusée : elle figure dans une liste publique. L'ajouter à trusted pour l'autoriser."
+	}
+	return msg, nil
+}
+
+func (d *Daemon) web() *web.Server {
+	return &web.Server{
+		Password: d.cfg.Web.Password,
+		Allowed:  d.bans.Protected,
+		Each:     d.store.Each,
+		Bans:     d.bans.All,
+		Blocked:  func(ip netip.Addr) bool { return d.cfg.Blocking.Enabled && d.bans.Blocked(ip) },
+		Unban:    d.unban,
+		State:    d.state,
+		Login: func(ip netip.Addr, ok bool) { // mêmes règles que pour SSH : force brute, nouvelle adresse
+			kind := event.AuthFail
+			if ok {
+				kind = event.AuthOK
+			}
+			d.event(event.Event{Kind: kind, Host: d.host, Service: "web", IP: ip, User: "idslite"})
+		},
+	}
+}
+
+func (d *Daemon) state() web.State {
+	s := web.State{Host: d.host, Started: d.started, Blocking: d.cfg.Blocking.Enabled, Banned: len(d.bans.All()),
+		PublicRanges: d.bans.PublicSize(), Problems: append([]string{}, d.problems()...), Sources: []web.Source{}}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, n := range sortedKeys(d.stats) {
+		st := d.stats[n]
+		s.Sources = append(s.Sources, web.Source{Name: n, Host: st.host, Lines: st.lines, Last: st.last})
+	}
+	return s
+}
+
 // admin répond à la ligne de commande sur le socket Unix, réservé à root.
 func (d *Daemon) admin() http.Handler {
 	mux := http.NewServeMux()
@@ -491,11 +549,12 @@ func (d *Daemon) admin() http.Handler {
 		}
 	}))
 	mux.HandleFunc("POST /unban", withIP(func(w http.ResponseWriter, _ *http.Request, ip netip.Addr) {
-		if !d.bans.Remove(ip) {
-			http.Error(w, "adresse non bloquée par IDSLite", http.StatusNotFound)
+		msg, err := d.unban(ip)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		}
-		fmt.Fprintf(w, "%s débloquée\n", event.Key(ip))
+		fmt.Fprintln(w, msg)
 	}))
 	return mux
 }

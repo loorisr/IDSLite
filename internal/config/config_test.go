@@ -48,19 +48,24 @@ func TestCanaries(t *testing.T) {
 
 func TestInvalid(t *testing.T) {
 	for in, want := range map[string]string{
-		"blockin: {}":                                      "blockin",
-		"rules: {ssh-brutforce: {}}":                       "règle inconnue",
-		"rules: {ssh-bruteforce: {threshold: 0}}":          "threshold",
-		"sources: {syslog: {listen: ':5514'}}":             "allow_from",
-		"sources: {files: [{path: /x, format: nginx}]}":    "format",
-		"trusted: [1.2.3]":                                 "adresse ou réseau",
-		"notify: {quiet_hours: '23h'}":                     "quiet_hours",
-		"notify: {daily_summary: '25:00'}":                 "daily_summary",
-		"notify: {pushover: {user: a}}":                    "pushover",
-		"heartbeat: {url: kuma.lan}":                       "heartbeat",
-		"notify: {telegram: {token: a}}":                   "telegram",
-		"notify: {min_severity: haute}":                    "sévérité",
-		"watch: {firewall: [{chain: INPUT, expect: '('}]}": "firewall",
+		"blockin: {}":                                                            "blockin",
+		"rules: {ssh-brutforce: {}}":                                             "règle inconnue",
+		"rules: {ssh-bruteforce: {threshold: 0}}":                                "threshold",
+		"sources: {syslog: {listen: ':5514'}}":                                   "allow_from",
+		"sources: {files: [{path: /x, format: nginx}]}":                          "format",
+		"trusted: [1.2.3]":                                                       "adresse ou réseau",
+		"notify: {quiet_hours: '23h'}":                                           "quiet_hours",
+		"notify: {daily_summary: '25:00'}":                                       "daily_summary",
+		"notify: {pushover: {user: a}}":                                          "pushover",
+		"heartbeat: {url: kuma.lan}":                                             "heartbeat",
+		"notify: {telegram: {token: a}}":                                         "telegram",
+		"notify: {min_severity: haute}":                                          "sévérité",
+		"web: {enabled: true}":                                                   "web.password",
+		"web: {enabled: true, password: court}":                                  "12 caractères",
+		"web: {enabled: true, password: assez-long-pour-aller, listen: ':9912'}": "web.listen",
+		"web: {enabled: true, password: assez-long-pour-aller, listen: '192.168.8.5:9912'}": "web.listen",
+		"web: {enabled: true, password: assez-long-pour-aller, listen: '127.0.0.1:9911'}":   "différents",
+		"watch: {firewall: [{chain: INPUT, expect: '('}]}":                                  "firewall",
 	} {
 		if _, err := Parse([]byte(in)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s : %v", in, err)

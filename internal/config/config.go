@@ -54,6 +54,12 @@ type Config struct {
 		Lists   []string `yaml:"lists"`
 	} `yaml:"blocking"`
 
+	Web struct {
+		Enabled  bool   `yaml:"enabled"`
+		Listen   string `yaml:"listen"`
+		Password string `yaml:"password"`
+	} `yaml:"web"`
+
 	Watch struct {
 		Ports struct {
 			Enabled bool     `yaml:"enabled"`
@@ -161,6 +167,7 @@ func defaults() *Config {
 	c.Heartbeat.Interval = 5 * time.Minute
 	c.Sources.Syslog.SilenceAfter = 24 * time.Hour
 	c.Blocking.Listen = "127.0.0.1:9911"
+	c.Web.Listen = "127.0.0.1:9912"
 	c.Watch.Docker.Socket = "/var/run/docker.sock"
 	c.Watch.Devices.Learning = 72 * time.Hour
 	c.Watch.System.Disks = []string{"/"}
@@ -203,6 +210,18 @@ func (c *Config) validate() error {
 	}
 	if c.Sources.Syslog.Listen != "" && len(c.Sources.Syslog.AllowFrom) == 0 {
 		fail("sources.syslog.allow_from est obligatoire : syslog n'est pas authentifié")
+	}
+
+	if c.Web.Enabled {
+		if len(c.Web.Password) < 12 {
+			fail("web.password doit avoir au moins 12 caractères")
+		}
+		if ap, err := netip.ParseAddrPort(c.Web.Listen); !strings.HasPrefix(c.Web.Listen, "unix:/") && (err != nil || !ap.Addr().IsLoopback()) {
+			fail("web.listen : 127.0.0.1:port ou unix:/chemin attendu, l'accès depuis le réseau passe par Caddy")
+		}
+		if c.Web.Listen == c.Blocking.Listen {
+			fail("web.listen et blocking.listen doivent être différents")
+		}
 	}
 
 	names := []string{}

@@ -35,6 +35,12 @@ blocking:
     # Free CrowdSec account, see the README:
     # - https://USER:PASSWORD@admin.api.crowdsec.net/v1/integrations/ID/content
 
+# Web interface, reachable through Caddy from the LAN only, see the README.
+web:
+  enabled: false
+  listen: unix:/run/idslite-check/web.sock # or 127.0.0.1:9912 if Caddy is not in Docker
+  password: "" # at least 12 characters
+
 watch:
   ports: { enabled: true, ignore: [] } # ignore: port numbers
   files: { enabled: true, extra: [] } # extra: other files, * patterns allowed

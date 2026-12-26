@@ -14,13 +14,14 @@ GL.iNet ─┘          ▼
                     └── blocking (opt-in) ┘
 ```
 
-Alert text and command output are currently in French.
+Alert text, command output and the web interface are currently in French.
 
 - [What it detects](#what-it-detects)
 - [Installation](#installation)
 - [Monitoring other machines](#monitoring-other-machines)
 - [Ransomware](#ransomware)
 - [Blocking](#blocking)
+- [Web interface](#web-interface)
 - [Health](#health)
 - [Commands](#commands)
 - [Limitations](#limitations)
@@ -37,6 +38,7 @@ Alert text and command output are currently in French.
 | `http-sensitive-files` | 3 files such as `/.env` or `/.git` in 5 min | info | warning | 4 h |
 | `http-exploit` | 1 request (Log4Shell, `../../`, SQL injection...) | info | critical | 24 h |
 | `http-scanner` | 1 request from a tool such as sqlmap or nikto | info | warning | 24 h |
+| `web-bruteforce` | 5 failures in 5 min on the IDSLite [web interface](#web-interface) | | warning | |
 | `sudo-failure` | 1 failure | warning | warning | |
 | `login-after-bruteforce` | successful login within an hour of a brute force | critical | critical | |
 | `new-login-ip` | login from an address never seen before | warning | info | |
@@ -255,6 +257,61 @@ lists, then add this to `blocking.lists`:
 ```
 
 Downloads are limited to one per 24 h, which IDSLite respects.
+
+## Web interface
+
+An optional web interface, built into the same program, has four screens:
+
+- **État**: current problems, counts for the last 24 h, latest warnings, and when
+  each log source was last heard;
+- **Alertes**: the history, filtered by period, severity, machine, rule, address
+  or text;
+- **Adresses bloquées**: blocked addresses, why and until when, with a button to
+  unblock them;
+- **Tendances**: alerts per hour or day, most active addresses, most triggered
+  rules.
+
+Unblocking an address is the only action it offers: it cannot change the
+configuration or run commands. It is off by default. To enable it, in
+`config.yaml`:
+
+```yaml
+web:
+  enabled: true
+  listen: unix:/run/idslite-check/web.sock
+  password: "at least 12 characters"
+```
+
+Caddy serves it over HTTPS. Add a site to the Caddyfile:
+
+```
+ids.example.com {
+	@outside not remote_ip private_ranges 100.64.0.0/10
+	abort @outside
+	log {
+		output file /var/log/caddy/access.log
+	}
+	reverse_proxy unix//run/idslite-check/web.sock
+}
+```
+
+If Caddy runs in Docker, it needs the `idslite-check` volume described under
+[Blocking](#blocking), even if blocking stays off. If it runs directly on the host
+while IDSLite is in Docker, set `web.listen: 127.0.0.1:9912` and use that address
+in `reverse_proxy`.
+
+Without Caddy, for example on a Raspberry Pi, keep `web.listen: 127.0.0.1:9912`,
+open a tunnel with `ssh -L 9912:127.0.0.1:9912 USER@PI_ADDRESS`, then go to
+`http://localhost:9912`.
+
+- **It is not reachable from the Internet.** IDSLite only listens locally and
+  refuses any visitor that is not on the LAN, on Tailscale or in `trusted`, even if
+  the Caddyfile lets them through. This relies on Caddy seeing the visitors' real
+  addresses, see [Caddy](#caddy).
+- If your devices reach Caddy over IPv6 with a public address, you get a 403 error:
+  add your home's IPv6 prefix to `trusted`.
+- After 10 wrong passwords in a minute, logins are refused for a minute. A session
+  lasts 7 days and ends when IDSLite restarts.
 
 ## Health
 

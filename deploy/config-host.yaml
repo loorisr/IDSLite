@@ -11,6 +11,9 @@ watch:
   system: { enabled: true, disks: [/], disk_max: 90, memory_max: 95 }
   # devices is left out: the main instance already reports new devices.
 
+# Web interface, through an SSH tunnel, see the README.
+# web: { enabled: true, listen: "127.0.0.1:9912", password: "at least 12 characters" }
+
 notify:
   quiet_hours: "23:00-07:00"
   daily_summary: "08:00"
