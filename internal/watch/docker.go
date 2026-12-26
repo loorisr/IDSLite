@@ -4,39 +4,31 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
-	"net"
-	"net/http"
 	"net/url"
 	"path"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/loorisr/idslite/internal/docker"
 	"github.com/loorisr/idslite/internal/event"
 )
 
 // Docker suit les événements du démon et signale les conteneurs inconnus ou
 // dotés de privilèges dangereux.
 type Docker struct {
-	Socket string
+	Client *docker.Client
 	State  State
 	Raise  Raise
 	Health func(error)
 
-	client *http.Client
-	known  map[string]bool // nom|image|risques
-	learn  bool
-	down   map[string]time.Time
+	known map[string]bool // nom|image|risques
+	learn bool
+	down  map[string]time.Time
 }
 
 func (d *Docker) Run(ctx context.Context) {
-	d.client = &http.Client{Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", d.Socket)
-		},
-	}}
 	d.down = map[string]time.Time{}
 	d.learn = !d.State.Load("containers", &d.known)
 	if d.known == nil {
@@ -63,44 +55,19 @@ func (d *Docker) Run(ctx context.Context) {
 	}
 }
 
-func (d *Docker) get(ctx context.Context, endpoint string) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker"+endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := d.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-		resp.Body.Close()
-		return nil, fmt.Errorf("docker %s : %s %s", endpoint, resp.Status, b)
-	}
-	return resp.Body, nil
-}
-
 // follow s'abonne aux événements avant de lister les conteneurs, pour qu'aucun
 // démarrage n'échappe entre les deux.
 func (d *Docker) follow(ctx context.Context) (connected bool, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	filter := url.QueryEscape(`{"type":["container"],"event":["start","die","oom","health_status"]}`)
-	events, err := d.get(ctx, "/events?filters="+filter)
+	events, err := d.Client.Get(ctx, "/events?filters="+filter)
 	if err != nil {
 		return false, err
 	}
 	defer events.Close()
 
-	body, err := d.get(ctx, "/containers/json")
-	if err != nil {
-		return false, err
-	}
-	var list []struct {
-		ID string `json:"Id"`
-	}
-	err = json.NewDecoder(body).Decode(&list)
-	body.Close()
+	list, err := d.Client.List(ctx, false)
 	if err != nil {
 		return false, err
 	}
@@ -196,7 +163,7 @@ func (c *container) risks() []string {
 }
 
 func (d *Docker) inspect(ctx context.Context, id string) {
-	body, err := d.get(ctx, "/containers/"+url.PathEscape(id)+"/json")
+	body, err := d.Client.Get(ctx, "/containers/"+url.PathEscape(id)+"/json")
 	if err != nil {
 		slog.Warn("conteneur déjà disparu ou illisible", "id", id, "err", err)
 		return

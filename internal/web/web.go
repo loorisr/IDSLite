@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/loorisr/idslite/internal/agent"
 	"github.com/loorisr/idslite/internal/ban"
 	"github.com/loorisr/idslite/internal/event"
 )
@@ -30,23 +31,16 @@ const (
 //go:embed assets
 var assets embed.FS
 
-// Source est une origine de logs.
-type Source struct {
-	Name  string    `json:"name"`
-	Host  string    `json:"host,omitempty"`
-	Lines int       `json:"lines"` // depuis le dernier résumé quotidien
-	Last  time.Time `json:"last,omitzero"`
-}
-
 // State est l'état du démon.
 type State struct {
-	Host         string    `json:"host"`
-	Started      time.Time `json:"started"`
-	Blocking     bool      `json:"blocking"`
-	Banned       int       `json:"banned"`
-	PublicRanges int       `json:"public_ranges"`
-	Problems     []string  `json:"problems"`
-	Sources      []Source  `json:"sources"`
+	Host         string          `json:"host"`
+	Started      time.Time       `json:"started"`
+	Blocking     bool            `json:"blocking"`
+	Banned       int             `json:"banned"`
+	PublicRanges int             `json:"public_ranges"`
+	Problems     []string        `json:"problems"`
+	Sources      []event.Source  `json:"sources"`
+	Machines     []agent.Machine `json:"machines"`
 }
 
 // Server relie l'interface au démon.

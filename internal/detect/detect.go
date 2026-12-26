@@ -64,6 +64,10 @@ func DefaultRules(canaries []string) []Rule {
 			title: "Force brute sur l'interface Proxmox", match: authFail("proxmox")},
 		{Name: "samba-bruteforce", Threshold: 10, Window: 5 * m, Ban: 4 * h, Severity: warn, Local: crit,
 			title: "Force brute Samba", match: authFail("samba")},
+		{Name: "app-bruteforce", Threshold: 5, Window: 5 * m, Ban: 4 * h, Severity: warn, Local: warn,
+			title: "Force brute sur une application", match: matchApp},
+		{Name: "second-factor", Threshold: 3, Window: 10 * m, Ban: 4 * h, Severity: crit, Local: warn,
+			title: "Mot de passe connu, second facteur refusé", match: matchSecondFactor},
 		{Name: "web-bruteforce", Threshold: 5, Window: 5 * m, Severity: warn, Local: warn,
 			title: "Force brute sur l'interface IDSLite", match: authFail("web")},
 		{Name: "sudo-failure", Threshold: 1, Window: m, Severity: warn, Local: warn,
@@ -87,6 +91,21 @@ func DefaultRules(canaries []string) []Rule {
 		{Name: LoginAfterBruteforce, Severity: crit, Local: crit, title: "Connexion RÉUSSIE après une force brute"},
 		{Name: NewLoginIP, Severity: warn, Local: info, title: "Connexion depuis une nouvelle adresse"},
 	}
+}
+
+func matchApp(e *event.Event) (string, bool) {
+	return account(e), e.App && e.Kind == event.AuthFail && !e.SecondFactor
+}
+
+func matchSecondFactor(e *event.Event) (string, bool) {
+	return account(e), e.App && e.Kind == event.AuthFail && e.SecondFactor
+}
+
+func account(e *event.Event) string {
+	if e.User == "" {
+		return e.Service
+	}
+	return e.Service + " (" + e.User + ")"
 }
 
 func matchCanary(names []string) func(*event.Event) (string, bool) {
@@ -275,6 +294,15 @@ func (r *Rule) alert(ev *event.Event, now time.Time, detail string) event.Alert 
 	if ev.Kind == event.FileOp {
 		a.Detail += "\nUtilisateur Samba : " + ev.User
 	}
+	if ev.App && docker.Contains(ev.IP) {
+		a.Detail += "\nAdresse interne à Docker : l'application ne voit pas celle du visiteur, voir le README."
+	}
+	if ev.NoBan && a.Ban > 0 {
+		a.Ban = 0
+		if !event.IsLocal(ev.IP) {
+			a.Detail += "\nPas de blocage automatique : l'adresse peut être falsifiée dans ce log, voir le README."
+		}
+	}
 	if ev.IP.IsValid() {
 		a.IP = ev.IP.String()
 		if event.IsLocal(ev.IP) {
@@ -283,6 +311,9 @@ func (r *Rule) alert(ev *event.Event, now time.Time, detail string) event.Alert 
 	}
 	return a
 }
+
+// docker est la plage où Docker crée ses réseaux par défaut.
+var docker = netip.MustParsePrefix("172.16.0.0/12")
 
 func describe(r *Rule, values []string) string {
 	seen := slices.Clone(values)
@@ -361,7 +392,11 @@ func (e *Engine) success(ev event.Event, source string, now time.Time) []event.A
 	var out []event.Alert
 	detail := fmt.Sprintf("%s, utilisateur %s", ev.Service, ev.User)
 	if r, ok := e.login[LoginAfterBruteforce]; ok {
-		if t := e.tracks[trackKey{ev.Service + "-bruteforce", source}]; t != nil && now.Before(t.mute) {
+		rule := ev.Service + "-bruteforce"
+		if ev.App {
+			rule = "app-bruteforce"
+		}
+		if t := e.tracks[trackKey{rule, source}]; t != nil && now.Before(t.mute) {
 			out = append(out, r.alert(&ev, now, detail))
 		}
 	}

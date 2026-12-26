@@ -139,6 +139,15 @@ const draw = {
 
 		$('latest').replaceChildren(...(recent.alerts.length ? recent.alerts.map((a) => alertRow(a, true))
 			: [el('p', { className: 'empty', textContent: 'Aucun avertissement ni alerte critique depuis 24 heures.' })]));
+		$('agents').hidden = !state.machines.length;
+		$('machines').tBodies[0].replaceChildren(...state.machines.map((m) => {
+			const seen = m.seen && new Date(m.seen);
+			const [level, text] = m.silent ? ['warning', 'Muette'] : !seen ? ['info', 'Jamais connectée'] : m.problems.length ? ['warning', 'À corriger'] : ['ok', 'Fonctionne'];
+			return el('tr', {},
+				el('td', { textContent: m.name }),
+				el('td', {}, el('span', { className: 'state' }, icon(level), text), ...m.problems.map((p) => el('div', { className: 'note', textContent: p }))),
+				el('td', { textContent: seen ? `${ago(seen)} (${dayTime.format(seen)})` : '–' }));
+		}));
 		$('sources').tBodies[0].replaceChildren(...state.sources.map((s) => el('tr', {},
 			el('td', { textContent: s.name }),
 			el('td', { textContent: s.host || state.host }),

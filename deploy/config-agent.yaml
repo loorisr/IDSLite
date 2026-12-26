@@ -1,0 +1,31 @@
+# Configuration of an agent: a Raspberry Pi, Proxmox, OMV or another Linux VM that
+# reports to the main IDSLite. Copy it to config.yaml. See config.yaml in this
+# folder for every option.
+
+# Block printed by "idslite agent-add NAME" on the main machine.
+# Leave it out to run on its own: this machine then sends all its alerts itself.
+# forward:
+#   to: "192.168.8.5:9913"
+#   key: "..."
+
+sources:
+  journal: true
+  # containers: # login failures in container logs, see the README
+  #   - { name: vaultwarden }
+
+watch:
+  ports: { enabled: true }
+  files: { enabled: true }
+  docker: { enabled: true } # false if this machine does not run Docker
+  system: { enabled: true, disks: [/], disk_max: 90, memory_max: 95 }
+  # devices is left out: the main machine already reports new devices.
+
+# Only used when the main machine does not answer: critical alerts then leave from
+# here. Use the same channel as on the main machine.
+notify:
+  quiet_hours: "23:00-07:00"
+  # pushover: { token: "application token", user: "user key" }
+
+# Without "forward" only:
+# web: { enabled: true, listen: "127.0.0.1:9912", password: "at least 12 characters" }
+# heartbeat: { url: "https://hc-ping.com/yyyy", interval: 5m }

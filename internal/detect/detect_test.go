@@ -3,6 +3,7 @@ package detect
 import (
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,5 +218,36 @@ func TestTrackingIsBounded(t *testing.T) {
 	}
 	if len(e.tracks) > maxKeys {
 		t.Errorf("%d entrées", len(e.tracks))
+	}
+}
+
+func TestApps(t *testing.T) {
+	e, _ := newEngine()
+	send := func(n int, ip string, ev event.Event) (out []event.Alert) {
+		ev.Host, ev.IP, ev.App = "vm", netip.MustParseAddr(ip), true
+		for range n {
+			out = append(out, e.Process(ev)...)
+		}
+		return out
+	}
+	fail := event.Event{Kind: event.AuthFail, Service: "authelia", User: "loris"}
+	if a := send(5, "203.0.113.50", fail); len(a) != 1 || a[0].Rule != "app-bruteforce" || a[0].Ban != 4*time.Hour || a[0].IP != "203.0.113.50" || !strings.Contains(a[0].Detail, "authelia (loris)") {
+		t.Errorf("%+v", a)
+	}
+	if a := send(1, "203.0.113.50", event.Event{Kind: event.AuthOK, Service: "authelia", User: "loris"}); len(a) != 2 || a[0].Rule != LoginAfterBruteforce {
+		t.Errorf("%+v", a)
+	}
+	second := fail
+	second.SecondFactor = true
+	if a := send(3, "203.0.113.51", second); len(a) != 1 || a[0].Rule != "second-factor" || a[0].Severity != event.Critical {
+		t.Errorf("%+v", a)
+	}
+	forged := fail
+	forged.NoBan = true
+	if a := send(5, "203.0.113.52", forged); len(a) != 1 || a[0].Ban != 0 || !strings.Contains(a[0].Detail, "Pas de blocage") {
+		t.Errorf("%+v", a)
+	}
+	if a := send(5, "172.18.0.1", fail); len(a) != 1 || !strings.Contains(a[0].Detail, "Docker") {
+		t.Errorf("%+v", a)
 	}
 }

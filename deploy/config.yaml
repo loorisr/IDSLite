@@ -9,7 +9,14 @@ sources:
   # Caddy access log, see the README to enable it.
   files:
     - path: /var/log/caddy/access.log
-      format: caddy # or syslog, for a file written by rsyslog
+      format: caddy # or syslog, for a file written by rsyslog, or an application
+    # - { path: /srv/nextcloud/data/nextcloud.log, format: nextcloud }
+
+  # Login failures in container logs, see the README. Adapt to your containers.
+  containers:
+    - { name: "*authelia*" } # * matches any text
+  #  - { name: vaultwarden }
+  #  - { name: my-app, login_failure: 'Failed login for (?P<user>\S+) from (?P<ip>\S+)$' }
 
   # Logs sent by Proxmox, OMV and the GL.iNet router (UDP).
   # allow_from: addresses of these three machines, to be adapted.
@@ -17,6 +24,9 @@ sources:
     listen: ":5514"
     allow_from: [192.168.8.1, 192.168.8.10, 192.168.8.11]
     silence_after: 24h # alert if one of them stops sending logs
+
+# Receive the alerts of agents installed on other machines, see the README.
+# agents: { listen: ":9913" }
 
 # Addresses that are never blocked. The LAN and Tailscale already are.
 # Add your home's public IP address if it is static.

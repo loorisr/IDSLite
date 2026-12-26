@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/loorisr/idslite/internal/docker"
 	"github.com/loorisr/idslite/internal/event"
 	"github.com/loorisr/idslite/internal/store"
 )
@@ -216,7 +217,7 @@ func TestDocker(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	r := newRecorder()
-	go (&Docker{Socket: sock, State: open(t, t.TempDir()), Raise: r.raise, Health: func(error) {}}).Run(ctx)
+	go (&Docker{Client: docker.New(sock), State: open(t, t.TempDir()), Raise: r.raise, Health: func(error) {}}).Run(ctx)
 	start := func(id string) { events <- `{"Action":"start","Actor":{"ID":"` + id + `","Attributes":{}}}` }
 	start("upd") // mise à jour d'image : silencieuse
 	start("new")

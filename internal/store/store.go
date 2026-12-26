@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/loorisr/idslite/internal/event"
@@ -93,14 +94,21 @@ func (s *Store) append(b []byte) error {
 	return errors.Join(err, f.Close())
 }
 
+// ByTime trie des alertes : celles d'un agent coupé du réseau arrivent en retard.
+func ByTime(list []event.Alert) {
+	slices.SortStableFunc(list, func(a, b event.Alert) int { return a.Time.Compare(b.Time) })
+}
+
 // Alerts renvoie les n dernières alertes, de la plus ancienne à la plus récente.
 func (s *Store) Alerts(n int) ([]event.Alert, error) {
 	var out []event.Alert
 	err := s.Each(func(a event.Alert) {
 		if out = append(out, a); len(out) > 2*n {
+			ByTime(out)
 			out = append(out[:0], out[len(out)-n:]...)
 		}
 	})
+	ByTime(out)
 	return out[max(0, len(out)-n):], err
 }
 

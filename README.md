@@ -8,16 +8,17 @@ blocking in Caddy) and PiGuard (host monitoring), without reusing their code.
 Proxmox ─┐
 OMV ─────┼─ syslog ─┐
 GL.iNet ─┘          ▼
-              Debian VM: IDSLite ──► Pushover, ntfy, Telegram, Discord
-              Caddy, SSH, Docker ┘        │
-                    ▲                     │
-                    └── blocking (opt-in) ┘
+Pi, VMs ─── agent ► Debian VM: IDSLite ──► Pushover, ntfy, Telegram, Discord
+              Caddy, SSH, Authelia, Docker ┘  │
+                    ▲                         │
+                    └──── blocking (opt-in) ──┘
 ```
 
 Alert text, command output and the web interface are currently in French.
 
 - [What it detects](#what-it-detects)
 - [Installation](#installation)
+- [Application logins](#application-logins)
 - [Monitoring other machines](#monitoring-other-machines)
 - [Ransomware](#ransomware)
 - [Blocking](#blocking)
@@ -38,6 +39,8 @@ Alert text, command output and the web interface are currently in French.
 | `http-sensitive-files` | 3 files such as `/.env` or `/.git` in 5 min | info | warning | 4 h |
 | `http-exploit` | 1 request (Log4Shell, `../../`, SQL injection...) | info | critical | 24 h |
 | `http-scanner` | 1 request from a tool such as sqlmap or nikto | info | warning | 24 h |
+| `app-bruteforce` | 5 failures in 5 min in an [application](#application-logins) such as Authelia | warning | warning | 4 h |
+| `second-factor` | 3 rejected second factors in 10 min: the password is known | critical | warning | 4 h |
 | `web-bruteforce` | 5 failures in 5 min on the IDSLite [web interface](#web-interface) | | warning | |
 | `sudo-failure` | 1 failure | warning | warning | |
 | `login-after-bruteforce` | successful login within an hour of a brute force | critical | critical | |
@@ -61,7 +64,7 @@ On the machine it runs on, IDSLite also reports:
   socket, `/etc`...);
 - an unknown device on the network;
 - a nearly full disk or memory, or a missing firewall rule;
-- a machine that stopped sending its logs.
+- a machine that stopped sending its logs, or an agent that went silent.
 
 The existing state is learned silently on first start, so install IDSLite on a
 clean machine. Network devices are learned for 3 days.
@@ -122,6 +125,87 @@ If Caddy runs in Docker, mount that folder from the host:
 real addresses and not a Docker network address (`172.x`). Otherwise every attack
 will look as if it came from the LAN.
 
+## Application logins
+
+IDSLite reads the logs of the containers you choose, finds failed logins and the
+visitor's address, then alerts and blocks that address in Caddy. Several
+applications answer a failed login with a normal status code, so Caddy's log alone
+does not show it.
+
+```yaml
+sources:
+  containers:
+    - { name: authelia }
+    - { name: "immich*" }           # * matches any text
+    - { name: git, app: gitea }     # if the name does not tell the application
+  files:
+    - { path: /srv/nextcloud/data/nextcloud.log, format: nextcloud }
+```
+
+A container that starts or restarts later is picked up within 10 seconds. If no
+container has the expected name for 2 minutes, `idslite health` reports it.
+
+### Authelia
+
+Nothing to change in Authelia: failures of the password, TOTP and other second
+factors are logged by default, in both `text` and `json` formats.
+
+- **Protect the login page itself**: put the `forward_auth` block of
+  [Blocking](#blocking) in Authelia's own site in the Caddyfile, and above
+  Authelia's `forward_auth` in the others.
+- Authelia only logs successful logins with `log.level: debug`. IDSLite then also
+  reports logins from a new address, and a login that follows a brute force.
+- If you set `log.file_path`, use `files` with `format: authelia`, or set
+  `log.keep_stdout: true`.
+
+### Other applications
+
+The application must see the visitor's address, not Caddy's:
+
+| `app` | Setting needed in the application | Blocks |
+|---|---|---|
+| `adguardhome` | Caddy's address in `dns.trusted_proxies` | yes |
+| `audiobookshelf` | none | alert only |
+| `authelia` | none | yes |
+| `gitea`, `forgejo` (Forgejo untested) | `REVERSE_PROXY_TRUSTED_PROXIES` | alert only |
+| `grafana` | none | yes |
+| `homeassistant` | `use_x_forwarded_for` and `trusted_proxies` | yes |
+| `immich` | `IMMICH_TRUSTED_PROXIES` | yes |
+| `jellyfin` | *Known proxies*, in the network settings | alert only |
+| `navidrome` | none | yes |
+| `nextcloud` | `trusted_proxies`; read its file, not its container | yes |
+| `paperless` | none | alert only |
+| `uptimekuma` | *Trust proxy*, in the reverse proxy settings | alert only |
+| `vaultwarden` | `IP_HEADER=X-Forwarded-For` | yes |
+
+If every alert shows a `172.x` address, this setting is missing.
+
+By default, Caddy replaces the `X-Forwarded-For` header sent by visitors. If you set
+`trusted_proxies` in Caddy, for example behind Cloudflare, it no longer does, and a
+visitor could make you block someone else. In that case, add
+`trusted_proxies_strict` next to it, and this to each site, Authelia included:
+
+```
+reverse_proxy authelia:9091 {
+	header_up X-Forwarded-For {client_ip}
+}
+```
+
+**Alert only**: these applications copy line breaks from the user name into their
+log. An attacker can therefore write fake lines there and accuse someone else's
+address. Add `ban: true` to the entry to block anyway.
+
+For any other application, give the regular expression of a failed login, with a
+group named `ip` and optionally `user`. It also starts as alert only. Anchor it with
+`^` and `$` so that text chosen by a visitor cannot imitate it:
+
+```yaml
+- { name: my-app, login_failure: '^Failed login for (?P<user>\S+) from (?P<ip>\S+)$', ban: true }
+```
+
+IDSLite only looks for logins. Keep a tool such as LoggiFly for crashes and your own
+keywords.
+
 ## Monitoring other machines
 
 ### Proxmox, OMV and the router: no agent
@@ -153,24 +237,57 @@ log level = 1 auth_audit:3
 | OMV | brute force on Samba and SSH, ransomware, mass deletion |
 | GL.iNet | brute force on SSH, every device that joins the network (DHCP) |
 
-### Raspberry Pi and other Linux hosts: a second instance
+### Raspberry Pi and other Linux hosts: an agent
 
 Ports, system files and containers are only monitored where IDSLite runs. To cover
-them on a Raspberry Pi 4, or on Proxmox and OMV themselves, install another
-instance there. It sends its own notifications, with its host name in the title.
+them on a Raspberry Pi 4, another VM, or Proxmox and OMV themselves, install IDSLite
+there as an agent. It is the same program. It analyses its own logs and sends only its
+alerts and its state to the Debian VM, which notifies, blocks in Caddy and shows
+everything in one place.
 
-Follow the [installation](#installation) steps with the smaller configuration:
+1. On the Debian VM, add this to `config.yaml`, then `docker compose restart`:
 
-```sh
-cp deploy/config-host.yaml config.yaml && chmod 600 config.yaml
-```
+   ```yaml
+   agents: { listen: ":9913" }
+   ```
 
+2. Still on the Debian VM, authorise the machine. The command prints its key once:
+
+   ```sh
+   docker exec idslite /idslite agent-add pi4
+   ```
+
+3. On the other machine, follow the [installation](#installation) steps with the
+   agent configuration, and paste the printed block into it:
+
+   ```sh
+   cp deploy/config-agent.yaml config.yaml && chmod 600 config.yaml
+   ```
+
+4. Back on the Debian VM, `idslite agents` shows the machine and its problems.
+
+How it behaves:
+
+- **If the Debian VM does not answer**, the agent keeps its alerts (up to 500) and
+  sends them later. After 20 seconds it sends critical alerts itself, through its own
+  `notify` section, and it warns you after 5 minutes.
+- **If the agent goes silent** for 5 minutes, the Debian VM warns you.
+- **The Debian VM cannot run anything on an agent.** Its replies are always empty.
+- The connection is encrypted. Each machine has its own key, and the agent checks that
+  it is talking to the right server. Only the LAN, Tailscale and `trusted` can connect.
+- A compromised agent can send false alerts and have Internet addresses blocked,
+  within 500 alerts per hour. `idslite agent-remove NAME` revokes its key.
+- Rules are tuned on each machine, in its own `config.yaml`.
+
+Notes:
+
+- Do not also send that machine's logs over syslog: SSH alerts would arrive twice.
+- If the Debian VM has a firewall, open TCP port 9913 to the LAN.
 - The published image needs a 64-bit system: `dpkg --print-architecture` must print
   `arm64` or `amd64`. On 32-bit Raspberry Pi OS (`armhf`), build it locally.
 - Raspberry Pi OS often disables memory limits, in which case Docker ignores the
   100 MB cap. To enable them, append `cgroup_enable=memory cgroup_memory=1` to the
   line in `/boot/firmware/cmdline.txt` and reboot.
-- Do not also send that machine's logs over syslog: SSH alerts would arrive twice.
 
 ## Ransomware
 
@@ -262,8 +379,8 @@ Downloads are limited to one per 24 h, which IDSLite respects.
 
 An optional web interface, built into the same program, has four screens:
 
-- **État**: current problems, counts for the last 24 h, latest warnings, and when
-  each log source was last heard;
+- **État**: current problems, counts for the last 24 h, latest warnings, agents, and
+  when each log source was last heard;
 - **Alertes**: the history, filtered by period, severity, machine, rule, address
   or text;
 - **Adresses bloquées**: blocked addresses, why and until when, with a button to
@@ -335,6 +452,9 @@ With Docker, prefix them with `docker exec`, for example
 | `idslite bans` | blocked addresses |
 | `idslite ban IP [duration]` | block an address (24 h by default) |
 | `idslite unban IP` | unblock an address |
+| `idslite agents` | machines that report here |
+| `idslite agent-add NAME` | authorise a machine and print its key |
+| `idslite agent-remove NAME` | revoke a machine |
 | `idslite check-config` | validate the configuration |
 | `idslite test-notify` | send a test notification |
 

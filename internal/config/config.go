@@ -3,9 +3,11 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -17,9 +19,11 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/loorisr/idslite/internal/agent"
 	"github.com/loorisr/idslite/internal/detect"
 	"github.com/loorisr/idslite/internal/event"
 	"github.com/loorisr/idslite/internal/notify"
+	"github.com/loorisr/idslite/internal/parse"
 	"github.com/loorisr/idslite/internal/watch"
 )
 
@@ -37,14 +41,24 @@ type Config struct {
 	} `yaml:"heartbeat"`
 
 	Sources struct {
-		Journal bool   `yaml:"journal"`
-		Files   []File `yaml:"files"`
-		Syslog  struct {
+		Journal    bool        `yaml:"journal"`
+		Files      []File      `yaml:"files"`
+		Containers []Container `yaml:"containers"`
+		Syslog     struct {
 			Listen       string        `yaml:"listen"`
 			AllowFrom    []Prefix      `yaml:"allow_from"`
 			SilenceAfter time.Duration `yaml:"silence_after"`
 		} `yaml:"syslog"`
 	} `yaml:"sources"`
+
+	// Une machine est soit centrale (agents), soit agent (forward), soit seule.
+	Agents struct {
+		Listen string `yaml:"listen"`
+	} `yaml:"agents"`
+	Forward struct {
+		To  string `yaml:"to"`
+		Key string `yaml:"key"`
+	} `yaml:"forward"`
 
 	Trusted  []Prefix        `yaml:"trusted"`
 	Rules    map[string]Rule `yaml:"rules"`
@@ -121,11 +135,50 @@ type Config struct {
 	QuietStart, QuietEnd time.Duration         `yaml:"-"`
 	Summary              *time.Duration        `yaml:"-"`
 	Firewall             []watch.FirewallCheck `yaml:"-"`
+	ForwardKey           agent.Key             `yaml:"-"`
 }
 
 type File struct {
 	Path   string `yaml:"path"`
 	Format string `yaml:"format"`
+}
+
+// Container désigne un ou plusieurs conteneurs dont lire les logs.
+type Container struct {
+	Name         string `yaml:"name"`          // * et ? admis
+	App          string `yaml:"app"`           // déduit du nom s'il est absent
+	LoginFailure string `yaml:"login_failure"` // expression régulière, à la place de app
+	Ban          *bool  `yaml:"ban"`
+
+	Parser parse.App `yaml:"-"`
+}
+
+func (c *Container) resolve() error {
+	if _, err := path.Match(c.Name, ""); c.Name == "" || err != nil {
+		return fmt.Errorf("name manquant ou invalide (%q)", c.Name)
+	}
+	var ok bool
+	switch {
+	case c.App != "" && c.LoginFailure != "":
+		return fmt.Errorf("%s : choisir entre app et login_failure", c.Name)
+	case c.LoginFailure != "":
+		var err error
+		if c.Parser, err = parse.CustomApp(cmp.Or(strings.Trim(c.Name, "*?"), "application"), c.LoginFailure); err != nil {
+			return fmt.Errorf("%s : login_failure : %w", c.Name, err)
+		}
+	case c.App != "":
+		if c.Parser, ok = parse.FindApp(c.App); !ok {
+			return fmt.Errorf("%s : application inconnue %q (%s)", c.Name, c.App, strings.Join(parse.AppNames(), ", "))
+		}
+	default:
+		if c.Parser, ok = parse.FindApp(c.Name); !ok {
+			return fmt.Errorf("%s : application non reconnue, préciser app (%s) ou login_failure", c.Name, strings.Join(parse.AppNames(), ", "))
+		}
+	}
+	if c.Ban != nil {
+		c.Parser.NoBan = !*c.Ban
+	}
+	return nil
 }
 
 // Rule modifie une règle intégrée ; les champs absents gardent leur valeur.
@@ -204,8 +257,28 @@ func (c *Config) validate() error {
 	fail := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 
 	for _, f := range c.Sources.Files {
-		if f.Path == "" || (f.Format != "caddy" && f.Format != "syslog") {
-			fail("sources.files : il faut un path et un format caddy ou syslog (%q, %q)", f.Path, f.Format)
+		if f.Path == "" || (f.Format != "caddy" && f.Format != "syslog" && !slices.Contains(parse.AppNames(), f.Format)) {
+			fail("sources.files : il faut un path et un format caddy, syslog ou une application (%q, %q)", f.Path, f.Format)
+		}
+	}
+	for i := range c.Sources.Containers {
+		if err := c.Sources.Containers[i].resolve(); err != nil {
+			fail("sources.containers : %w", err)
+		}
+	}
+	if f := c.Forward; f.To != "" || f.Key != "" {
+		var err error
+		if c.ForwardKey, err = agent.ParseKey(f.Key); err != nil {
+			fail("forward.key : %w", err)
+		}
+		if host, port, err := net.SplitHostPort(f.To); err != nil || host == "" || port == "" {
+			fail("forward.to : adresse:port de la machine centrale attendue (%q)", f.To)
+		}
+		if c.Agents.Listen != "" {
+			fail("agents et forward s'excluent : une machine est centrale ou agent")
+		}
+		if c.Notify.DailySummary != "" {
+			fail("notify.daily_summary : à retirer, le résumé est envoyé par la machine centrale")
 		}
 	}
 	if c.Sources.Syslog.Listen != "" && len(c.Sources.Syslog.AllowFrom) == 0 {

@@ -35,6 +35,9 @@ const usage = `Usage : idslite [-config fichier] <commande>
   bans              adresses bloquées
   ban IP [durée]    bloquer une adresse (24h par défaut)
   unban IP          débloquer une adresse
+  agents            machines qui envoient leurs alertes ici
+  agent-add NOM     autoriser une machine et afficher sa clé
+  agent-remove NOM  retirer une machine
   version
 `
 
@@ -79,8 +82,11 @@ func command(path string, args []string) error {
 		}
 		return daemon.Run(ctx, cfg)
 	case "check-config":
-		if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 && (len(cfg.Notifier().Targets) > 0 || cfg.Web.Password != "") {
+		if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 && (len(cfg.Notifier().Targets) > 0 || cfg.Web.Password != "" || cfg.Forward.Key != "") {
 			fmt.Println("Attention : ce fichier contient des secrets, le protéger avec chmod 600.")
+		}
+		if cfg.Forward.To != "" && len(cfg.Notifier().Targets) == 0 {
+			fmt.Println("Attention : sans canal dans notify, les alertes critiques attendront si la machine centrale est arrêtée.")
 		}
 		fmt.Println("Configuration valide.")
 		return nil
@@ -110,6 +116,14 @@ func command(path string, args []string) error {
 		return admin(ctx, cfg.Socket, http.MethodPost, "/ban", url.Values{"ip": {arg(1, "")}, "for": {arg(2, "24h")}})
 	case "unban":
 		return admin(ctx, cfg.Socket, http.MethodPost, "/unban", url.Values{"ip": {arg(1, "")}})
+	case "agents", "agent-add", "agent-remove":
+		if cfg.Agents.Listen == "" {
+			return fmt.Errorf("agents.listen n'est pas configuré : cette commande est pour la machine centrale")
+		}
+		if args[0] == "agents" {
+			return admin(ctx, cfg.Socket, http.MethodGet, "/agents", nil)
+		}
+		return admin(ctx, cfg.Socket, http.MethodPost, "/"+args[0], url.Values{"name": {arg(1, "")}})
 	}
 	return fmt.Errorf("commande inconnue %q", args[0])
 }

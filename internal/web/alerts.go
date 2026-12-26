@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/loorisr/idslite/internal/event"
+	"github.com/loorisr/idslite/internal/store"
 )
 
 const (
@@ -114,7 +115,10 @@ func (s *Server) alerts(w http.ResponseWriter, r *http.Request) {
 			m[name] = t
 		}
 		t.N++
-		t.Title, t.Last = a.Title, a.Time
+		t.Title = a.Title
+		if a.Time.After(t.Last) {
+			t.Last = a.Time
+		}
 	}
 	err := s.Each(func(a event.Alert) {
 		if res.Oldest.IsZero() {
@@ -143,6 +147,7 @@ func (s *Server) alerts(w http.ResponseWriter, r *http.Request) {
 		}
 		// Ne garder que les dernières : l'historique peut être long.
 		if res.Alerts = append(res.Alerts, a); len(res.Alerts) > 2*limit {
+			store.ByTime(res.Alerts)
 			res.Alerts = append(res.Alerts[:0], res.Alerts[len(res.Alerts)-limit:]...)
 		}
 	})
@@ -151,6 +156,7 @@ func (s *Server) alerts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "historique illisible", http.StatusInternalServerError)
 		return
 	}
+	store.ByTime(res.Alerts)
 	res.Alerts = res.Alerts[max(0, len(res.Alerts)-limit):]
 	slices.Reverse(res.Alerts)
 	res.Hosts, res.RuleNames = keys(hosts), keys(names)

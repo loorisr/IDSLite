@@ -10,7 +10,7 @@ import (
 )
 
 func TestExampleIsValid(t *testing.T) {
-	for _, f := range []string{"config.yaml", "config-host.yaml"} {
+	for _, f := range []string{"config.yaml", "config-agent.yaml"} {
 		if _, err := Load("../../deploy/" + f); err != nil {
 			t.Error(err)
 		}
@@ -66,6 +66,57 @@ func TestInvalid(t *testing.T) {
 		"web: {enabled: true, password: assez-long-pour-aller, listen: '192.168.8.5:9912'}": "web.listen",
 		"web: {enabled: true, password: assez-long-pour-aller, listen: '127.0.0.1:9911'}":   "différents",
 		"watch: {firewall: [{chain: INPUT, expect: '('}]}":                                  "firewall",
+	} {
+		if _, err := Parse([]byte(in)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s : %v", in, err)
+		}
+	}
+}
+
+func TestContainers(t *testing.T) {
+	c, err := Parse([]byte(`
+sources:
+  containers:
+    - { name: "*authelia*" }
+    - { name: git, app: gitea }
+    - { name: git2, app: gitea, ban: true }
+    - { name: maison, login_failure: 'refus (?P<ip>\S+)' }
+  files: [{path: /x, format: nextcloud}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, x := range c.Sources.Containers {
+		got = append(got, fmt.Sprint(x.Parser.Name, " ", x.Parser.NoBan))
+	}
+	if s := strings.Join(got, ", "); s != "authelia false, gitea true, gitea false, maison true" {
+		t.Error(s)
+	}
+	for in, want := range map[string]string{
+		"{app: gitea}":              "name",
+		"{name: '['}":               "name",
+		"{name: web}":               "non reconnue",
+		"{name: x, app: portainer}": "inconnue",
+		"{name: x, login_failure: 'sans adresse'}": "groupe",
+		"{name: x, app: gitea, login_failure: x}":  "choisir",
+	} {
+		if _, err := Parse([]byte("sources: {containers: [" + in + "]}")); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s : %v", in, err)
+		}
+	}
+}
+
+func TestForward(t *testing.T) {
+	key := strings.Repeat("A", 86)
+	if _, err := Parse([]byte("forward: {to: '192.168.8.5:9913', key: " + key + "}")); err != nil {
+		t.Error(err)
+	}
+	for in, want := range map[string]string{
+		"forward: {to: '192.168.8.5:9913'}":                                        "forward.key",
+		"forward: {to: 192.168.8.5, key: " + key + "}":                             "forward.to",
+		"forward: {to: 'a:1', key: " + key + "}\nagents: {listen: ':9913'}":        "s'excluent",
+		"forward: {to: 'a:1', key: " + key + "}\nnotify: {daily_summary: '08:00'}": "daily_summary",
 	} {
 		if _, err := Parse([]byte(in)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s : %v", in, err)

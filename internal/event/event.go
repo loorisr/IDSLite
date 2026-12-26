@@ -26,6 +26,10 @@ type Event struct {
 	IP      netip.Addr
 	User    string
 
+	App          bool // vient du log d'une application
+	SecondFactor bool // le mot de passe était bon, pas le second facteur
+	NoBan        bool // adresse falsifiable : alerter sans bloquer
+
 	Method, Vhost, URI, UserAgent string
 	Status                        int
 
@@ -74,6 +78,14 @@ type Alert struct {
 	Detail   string        `json:"detail,omitempty"`
 	Banned   bool          `json:"banned,omitempty"`
 	Ban      time.Duration `json:"-"` // durée de blocage demandée par la règle
+}
+
+// Source est une origine de logs.
+type Source struct {
+	Name  string    `json:"name"`
+	Host  string    `json:"host,omitempty"`
+	Lines int       `json:"lines"` // depuis le dernier résumé quotidien
+	Last  time.Time `json:"last,omitzero"`
 }
 
 // Clean retire les caractères de contrôle et borne la longueur : les logs

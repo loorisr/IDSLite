@@ -18,9 +18,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/loorisr/idslite/internal/agent"
 	"github.com/loorisr/idslite/internal/ban"
 	"github.com/loorisr/idslite/internal/config"
 	"github.com/loorisr/idslite/internal/detect"
+	"github.com/loorisr/idslite/internal/docker"
 	"github.com/loorisr/idslite/internal/event"
 	"github.com/loorisr/idslite/internal/notify"
 	"github.com/loorisr/idslite/internal/parse"
@@ -47,6 +49,8 @@ type Daemon struct {
 	bans     *ban.List
 	notifier *notify.Notifier
 	devices  *watch.Devices
+	agents   *agent.Server // machine centrale
+	forward  *agent.Client // agent
 
 	mu      sync.Mutex
 	stats   map[string]*sourceStat
@@ -123,6 +127,18 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	d.bans = ban.New(config.Prefixes(cfg.Trusted), bans)
 	st.Load("senders", &d.senders)
 
+	if cfg.Agents.Listen != "" {
+		d.agents = &agent.Server{Host: host, Allowed: d.bans.Protected, Receive: d.record, Raise: d.raise, State: st}
+		if err := d.agents.Open(); err != nil {
+			return err
+		}
+	}
+	if cfg.Forward.To != "" {
+		d.forward = &agent.Client{To: cfg.Forward.To, Key: cfg.ForwardKey, State: st, Health: d.setHealth(link),
+			Snapshot: d.report, Fallback: d.fallback}
+		d.forward.Start()
+	}
+
 	// Ouvrir toutes les écoutes avant de démarrer : un port occupé doit être
 	// une erreur visible, pas une protection absente.
 	var wg sync.WaitGroup
@@ -155,16 +171,28 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		}
 		run(func() { serve(ctx, l, d.web().Handler()) })
 	}
+	if addr := cfg.Agents.Listen; addr != "" {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("agents : %w", err)
+		}
+		run(func() { serve(ctx, d.agents.Listener(l), d.agents.Handler()) })
+		run(func() { watch.Every(ctx, time.Minute, d.agents.Check) })
+		run(func() { watch.Every(ctx, 10*time.Minute, d.agents.Save) })
+	}
 	admin, err := listenUnix(cfg.Socket, 0o600)
 	if err != nil {
 		return err
 	}
 	run(func() { serve(ctx, admin, d.admin()) })
 
-	if len(d.notifier.Targets) == 0 {
+	if len(d.notifier.Targets) == 0 && d.forward == nil {
 		slog.Warn("aucun canal de notification : les alertes ne seront que journalisées")
 	}
 	d.notifier.Start(ctx)
+	if d.forward != nil {
+		run(func() { d.forward.Run(ctx) })
+	}
 	d.startSources(ctx, run)
 	d.startWatchers(ctx, run)
 	if cfg.Summary != nil {
@@ -187,6 +215,9 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	wg.Wait()
 	d.persist()
 	d.store.Save("senders", d.senders)
+	if d.agents != nil {
+		d.agents.Save()
+	}
 	return nil
 }
 
@@ -238,6 +269,10 @@ func (d *Daemon) startSources(ctx context.Context, run func(func())) {
 					if ev, ok := parse.Caddy(d.host, line); ok {
 						d.event(ev)
 					}
+				} else if app, ok := parse.FindApp(f.Format); ok {
+					if ev, ok := app.Parse(d.host, strings.TrimRight(string(line), "\r\n")); ok {
+						d.event(ev)
+					}
 				} else if host, tag, msg, ok := parse.Syslog(string(line)); ok {
 					if host == "" {
 						host = d.host
@@ -247,6 +282,20 @@ func (d *Daemon) startSources(ctx context.Context, run func(func())) {
 			})
 		})
 	}
+	if len(d.cfg.Sources.Containers) == 0 {
+		return
+	}
+	var wanted []source.Container
+	for _, c := range d.cfg.Sources.Containers {
+		wanted = append(wanted, source.Container{Pattern: c.Name, Health: d.setHealth("conteneur " + c.Name), Line: func(name, line string) {
+			d.count("conteneur " + name)
+			if ev, ok := c.Parser.Parse(d.host, line); ok {
+				d.event(ev)
+			}
+		}})
+	}
+	client := docker.New(d.cfg.Watch.Docker.Socket)
+	run(func() { source.Containers(ctx, client, 10*time.Second, wanted) })
 }
 
 func (d *Daemon) startWatchers(ctx context.Context, run func(func())) {
@@ -264,7 +313,7 @@ func (d *Daemon) startWatchers(ctx context.Context, run func(func())) {
 		run(func() { watch.Every(ctx, 15*time.Second, f.Scan) })
 	}
 	if w.Docker.Enabled {
-		k := &watch.Docker{Socket: w.Docker.Socket, State: d.store, Raise: d.raise, Health: d.setHealth("docker")}
+		k := &watch.Docker{Client: docker.New(w.Docker.Socket), State: d.store, Raise: d.raise, Health: d.setHealth("docker")}
 		run(func() { k.Run(ctx) })
 	}
 	if w.Devices.Enabled {
@@ -321,11 +370,20 @@ func (d *Daemon) syslog(from netip.Addr, line string) {
 	}
 }
 
-// raise bloque si nécessaire, enregistre puis notifie.
+// raise traite une alerte de cette machine. Un agent la transmet : c'est la
+// machine centrale qui notifie.
 func (d *Daemon) raise(a event.Alert) {
 	if a.Host == "" {
 		a.Host = d.host
 	}
+	d.record(a, d.forward == nil)
+	if d.forward != nil {
+		d.forward.Alert(a)
+	}
+}
+
+// record bloque si nécessaire, enregistre puis notifie.
+func (d *Daemon) record(a event.Alert, notify bool) {
 	if d.cfg.Blocking.Enabled && a.Ban > 0 {
 		if ip, err := netip.ParseAddr(a.IP); err == nil {
 			a.Banned = d.bans.Add(ip, a.Ban, a.Rule)
@@ -333,7 +391,9 @@ func (d *Daemon) raise(a event.Alert) {
 	}
 	slog.Warn("alerte", "severity", a.Severity, "rule", a.Rule, "host", a.Host, "ip", a.IP, "title", a.Title, "detail", a.Detail, "banned", a.Banned)
 	d.store.Append(a)
-	d.notifier.Alert(a)
+	if notify {
+		d.notifier.Alert(a)
+	}
 }
 
 func (d *Daemon) register(name string) {
@@ -437,17 +497,29 @@ func (d *Daemon) summary() string {
 	for _, p := range d.problems() {
 		fmt.Fprintf(&b, "⚠ %s\n", p)
 	}
+	if d.agents != nil {
+		d.machines(&b)
+	}
 	b.WriteString("Sources :\n")
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, n := range sortedKeys(d.stats) {
-		if s := d.stats[n]; s.lines == 0 {
+		if s := d.stats[n]; s.lines == 0 && d.mayBeQuiet(n) {
+			fmt.Fprintf(&b, "  %s : aucune ligne\n", n)
+		} else if s.lines == 0 {
 			fmt.Fprintf(&b, "  ⚠ %s : aucune ligne reçue\n", n)
 		} else {
 			fmt.Fprintf(&b, "  %s : %d lignes, dernière à %s\n", n, s.lines, s.last.Format("15:04"))
 		}
 	}
 	return b.String()
+}
+
+// mayBeQuiet : le log d'une application peut rester vide toute une journée.
+func (d *Daemon) mayBeQuiet(source string) bool {
+	return strings.HasPrefix(source, "conteneur ") || slices.ContainsFunc(d.cfg.Sources.Files, func(f config.File) bool {
+		return f.Path == source && f.Format != "caddy" && f.Format != "syslog"
+	})
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -492,14 +564,30 @@ func (d *Daemon) web() *web.Server {
 
 func (d *Daemon) state() web.State {
 	s := web.State{Host: d.host, Started: d.started, Blocking: d.cfg.Blocking.Enabled, Banned: len(d.bans.All()),
-		PublicRanges: d.bans.PublicSize(), Problems: append([]string{}, d.problems()...), Sources: []web.Source{}}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for _, n := range sortedKeys(d.stats) {
-		st := d.stats[n]
-		s.Sources = append(s.Sources, web.Source{Name: n, Host: st.host, Lines: st.lines, Last: st.last})
+		PublicRanges: d.bans.PublicSize(), Problems: append([]string{}, d.problems()...), Sources: d.sources(), Machines: []agent.Machine{}}
+	if d.agents != nil {
+		s.Machines = d.agents.Machines()
+		for _, m := range s.Machines {
+			for _, o := range m.Sources {
+				if o.Host == "" {
+					o.Host = m.Name
+				}
+				s.Sources = append(s.Sources, o)
+			}
+		}
 	}
 	return s
+}
+
+func (d *Daemon) sources() []event.Source {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := []event.Source{}
+	for _, n := range sortedKeys(d.stats) {
+		s := d.stats[n]
+		out = append(out, event.Source{Name: n, Host: s.host, Lines: s.lines, Last: s.last})
+	}
+	return out
 }
 
 // admin répond à la ligne de commande sur le socket Unix, réservé à root.
@@ -556,5 +644,8 @@ func (d *Daemon) admin() http.Handler {
 		}
 		fmt.Fprintln(w, msg)
 	}))
+	if d.agents != nil {
+		d.agentCommands(mux)
+	}
 	return mux
 }
