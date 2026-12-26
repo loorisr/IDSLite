@@ -98,8 +98,15 @@ sources:
 		"{name: '['}":               "name",
 		"{name: web}":               "non reconnue",
 		"{name: x, app: portainer}": "inconnue",
-		"{name: x, login_failure: 'sans adresse'}": "groupe",
-		"{name: x, app: gitea, login_failure: x}":  "choisir",
+		"{name: x, login_failure: 'sans adresse'}":          "groupe",
+		"{name: x, app: gitea, login_failure: x}":           "choisir",
+		"{name: x, keywords: ['']}":                         "text ou regex",
+		"{name: x, keywords: [{text: a, regex: b}]}":        "text ou regex",
+		"{name: x, keywords: [{regex: '('}]}":               "parsing",
+		"{name: x, keywords: [{regex: 'a*'}]}":              "toutes les lignes",
+		"{name: x, keywords: [{txt: a}]}":                   "txt",
+		"{name: x, keywords: [{text: a, severity: haute}]}": "sévérité",
+		"{name: x, keywords: [a], ignore: ['']}":            "ignore",
 	} {
 		if _, err := Parse([]byte("sources: {containers: [" + in + "]}")); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s : %v", in, err)
@@ -121,5 +128,26 @@ func TestForward(t *testing.T) {
 		if _, err := Parse([]byte(in)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s : %v", in, err)
 		}
+	}
+}
+
+func TestKeywords(t *testing.T) {
+	c, err := Parse([]byte(`
+sources:
+  containers:
+    - { name: vaultwarden, keywords: [404, "a.b"] }
+    - { name: "*", keywords: [{ regex: 'code [1-9]', severity: critical, cooldown: 1h }], ignore: [healthcheck] }
+    - { name: bavard, ignore: [panic] }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := c.Sources.Containers[0], c.Sources.Containers[1]
+	if a.Parser.Name != "vaultwarden" || a.Words[0].Label != "404" || a.Words[0].Severity != event.Warning || a.Words[0].Cooldown != 10*time.Minute ||
+		a.Words[1].Expr.MatchString("axb") || !a.Words[1].Expr.MatchString("xA.Bx") {
+		t.Errorf("%+v", a)
+	}
+	if b.Parser.Name != "" || b.Words[0].Severity != event.Critical || b.Words[0].Cooldown != time.Hour || !b.Words[0].Expr.MatchString("Exit CODE 3") {
+		t.Errorf("%+v", b)
 	}
 }

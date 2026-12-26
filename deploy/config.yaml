@@ -17,6 +17,8 @@ sources:
     - { name: "*authelia*" } # * matches any text
   #  - { name: vaultwarden }
   #  - { name: my-app, login_failure: 'Failed login for (?P<user>\S+) from (?P<ip>\S+)$' }
+  # Words to look for in container logs, see the README.
+  #  - { name: "*", keywords: [panic, out of memory, { text: backup failed, severity: critical }] }
 
   # Logs sent by Proxmox, OMV and the GL.iNet router (UDP).
   # allow_from: addresses of these three machines, to be adapted.

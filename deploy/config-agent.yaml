@@ -10,8 +10,9 @@
 
 sources:
   journal: true
-  # containers: # login failures in container logs, see the README
+  # containers: # login failures and keywords in container logs, see the README
   #   - { name: vaultwarden }
+  #   - { name: "*", keywords: [panic, out of memory] }
 
 watch:
   ports: { enabled: true }

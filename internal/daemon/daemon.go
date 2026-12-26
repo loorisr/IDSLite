@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -287,15 +288,36 @@ func (d *Daemon) startSources(ctx context.Context, run func(func())) {
 	}
 	var wanted []source.Container
 	for _, c := range d.cfg.Sources.Containers {
-		wanted = append(wanted, source.Container{Pattern: c.Name, Health: d.setHealth("conteneur " + c.Name), Line: func(name, line string) {
-			d.count("conteneur " + name)
-			if ev, ok := c.Parser.Parse(d.host, line); ok {
-				d.event(ev)
-			}
-		}})
+		wanted = append(wanted, source.Container{Pattern: c.Name, Health: d.setHealth("conteneur " + c.Name)})
 	}
 	client := docker.New(d.cfg.Watch.Docker.Socket)
-	run(func() { source.Containers(ctx, client, 10*time.Second, wanted) })
+	keywords := &watch.Keywords{Raise: d.raise}
+	run(func() {
+		source.Containers(ctx, client, docker.SelfID(), 10*time.Second, wanted, func(name, line string, entries []int) {
+			d.containerLine(keywords, name, line, entries)
+		})
+	})
+}
+
+// containerLine applique à une ligne la première application reconnue et les
+// mots-clés de toutes les entrées qui désignent ce conteneur.
+func (d *Daemon) containerLine(k *watch.Keywords, name, line string, entries []int) {
+	d.count("conteneur " + name)
+	var words []watch.Keyword
+	var ignore []*regexp.Regexp
+	parsed := false
+	for _, i := range entries {
+		c := &d.cfg.Sources.Containers[i]
+		words, ignore = append(words, c.Words...), append(ignore, c.IgnoreExprs...)
+		if c.Parser.Name == "" || parsed {
+			continue
+		}
+		parsed = true
+		if ev, ok := c.Parser.Parse(d.host, line); ok {
+			d.event(ev)
+		}
+	}
+	k.Scan(name, line, words, ignore)
 }
 
 func (d *Daemon) startWatchers(ctx context.Context, run func(func())) {

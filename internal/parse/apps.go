@@ -84,6 +84,9 @@ func CustomApp(name, expr string) (App, error) {
 
 // Parse renvoie l'événement contenu dans la ligne, s'il y en a un.
 func (a App) Parse(host, line string) (event.Event, bool) {
+	if a.parse == nil {
+		return event.Event{}, false
+	}
 	ev, addr, ok := a.parse(line)
 	if !ok {
 		return event.Event{}, false

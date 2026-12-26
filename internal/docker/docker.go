@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -81,6 +82,40 @@ func (c *Client) List(ctx context.Context, all bool) ([]Container, error) {
 		out[i].Running = out[i].State == "running" || out[i].State == ""
 	}
 	return out, nil
+}
+
+// Starts appelle fn à chaque démarrage de conteneur, jusqu'à la perte de la
+// connexion.
+func (c *Client) Starts(ctx context.Context, fn func(id string)) error {
+	body, err := c.Get(ctx, "/events?filters="+url.QueryEscape(`{"type":["container"],"event":["start"]}`))
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+	dec := json.NewDecoder(body)
+	for {
+		var ev struct{ Actor struct{ ID string } }
+		if err := dec.Decode(&ev); err != nil {
+			return err
+		}
+		fn(ev.Actor.ID)
+	}
+}
+
+var ownMount = regexp.MustCompile(`(?m)/containers/([0-9a-f]{64})/\S+ /etc/host(?:name|s) `)
+
+// SelfID renvoie l'identifiant du conteneur où tourne IDSLite, ou "". Docker y
+// monte /etc/hostname depuis le dossier du conteneur.
+func SelfID() string {
+	b, _ := os.ReadFile("/proc/self/mountinfo")
+	return selfID(b)
+}
+
+func selfID(mountinfo []byte) string {
+	if m := ownMount.FindSubmatch(mountinfo); m != nil {
+		return string(m[1])
+	}
+	return ""
 }
 
 const maxLine = 256 << 10

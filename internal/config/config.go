@@ -145,17 +145,79 @@ type File struct {
 
 // Container désigne un ou plusieurs conteneurs dont lire les logs.
 type Container struct {
-	Name         string `yaml:"name"`          // * et ? admis
-	App          string `yaml:"app"`           // déduit du nom s'il est absent
-	LoginFailure string `yaml:"login_failure"` // expression régulière, à la place de app
-	Ban          *bool  `yaml:"ban"`
+	Name         string    `yaml:"name"`          // * et ? admis
+	App          string    `yaml:"app"`           // déduit du nom s'il est absent
+	LoginFailure string    `yaml:"login_failure"` // expression régulière, à la place de app
+	Ban          *bool     `yaml:"ban"`
+	Keywords     []Keyword `yaml:"keywords"`
+	Ignore       []string  `yaml:"ignore"` // une ligne avec un de ces textes ne déclenche aucun mot-clé
 
-	Parser parse.App `yaml:"-"`
+	Parser      parse.App        `yaml:"-"` // sans nom si l'entrée ne sert qu'aux mots-clés
+	Words       []watch.Keyword  `yaml:"-"`
+	IgnoreExprs []*regexp.Regexp `yaml:"-"`
+}
+
+// Keyword est un simple texte, ou un texte ou une expression avec des réglages.
+type Keyword struct {
+	Text     string         `yaml:"text"`
+	Regex    string         `yaml:"regex"`
+	Severity event.Severity `yaml:"severity"`
+	Cooldown time.Duration  `yaml:"cooldown"`
+}
+
+func (k *Keyword) UnmarshalYAML(n *yaml.Node) error {
+	k.Severity, k.Cooldown = event.Warning, 10*time.Minute
+	if n.Kind == yaml.ScalarNode {
+		return n.Decode(&k.Text)
+	}
+	for i := 0; i < len(n.Content); i += 2 { // Decode ne refuse pas les clés inconnues
+		if key := n.Content[i].Value; n.Kind == yaml.MappingNode && !slices.Contains([]string{"text", "regex", "severity", "cooldown"}, key) {
+			return fmt.Errorf("line %d: field %s not found in keywords", n.Content[i].Line, key)
+		}
+	}
+	type plain Keyword
+	return n.Decode((*plain)(k))
+}
+
+// compile ignore la casse.
+func (k *Keyword) compile() (watch.Keyword, error) {
+	w := watch.Keyword{Label: k.Text + k.Regex, Severity: k.Severity, Cooldown: k.Cooldown}
+	if (k.Text == "") == (k.Regex == "") {
+		return w, errors.New("keywords : il faut text ou regex, non vide")
+	}
+	expr := k.Regex
+	if k.Text != "" {
+		expr = regexp.QuoteMeta(k.Text)
+	}
+	var err error
+	if w.Expr, err = regexp.Compile("(?i)" + expr); err != nil {
+		return w, fmt.Errorf("keywords : %w", err)
+	}
+	if w.Expr.MatchString("") {
+		return w, fmt.Errorf("keywords : %q correspond à toutes les lignes", w.Label)
+	}
+	if k.Cooldown < 0 {
+		return w, fmt.Errorf("keywords : cooldown négatif pour %q", w.Label)
+	}
+	return w, nil
 }
 
 func (c *Container) resolve() error {
 	if _, err := path.Match(c.Name, ""); c.Name == "" || err != nil {
 		return fmt.Errorf("name manquant ou invalide (%q)", c.Name)
+	}
+	for i := range c.Keywords {
+		w, err := c.Keywords[i].compile()
+		if err != nil {
+			return fmt.Errorf("%s : %w", c.Name, err)
+		}
+		c.Words = append(c.Words, w)
+	}
+	for _, s := range c.Ignore {
+		if s == "" {
+			return fmt.Errorf("%s : texte vide dans ignore", c.Name)
+		}
+		c.IgnoreExprs = append(c.IgnoreExprs, regexp.MustCompile("(?i)"+regexp.QuoteMeta(s)))
 	}
 	var ok bool
 	switch {
@@ -171,8 +233,8 @@ func (c *Container) resolve() error {
 			return fmt.Errorf("%s : application inconnue %q (%s)", c.Name, c.App, strings.Join(parse.AppNames(), ", "))
 		}
 	default:
-		if c.Parser, ok = parse.FindApp(c.Name); !ok {
-			return fmt.Errorf("%s : application non reconnue, préciser app (%s) ou login_failure", c.Name, strings.Join(parse.AppNames(), ", "))
+		if c.Parser, ok = parse.FindApp(c.Name); !ok && c.Keywords == nil && c.Ignore == nil {
+			return fmt.Errorf("%s : application non reconnue, préciser app (%s), login_failure ou keywords", c.Name, strings.Join(parse.AppNames(), ", "))
 		}
 	}
 	if c.Ban != nil {

@@ -32,7 +32,7 @@ func TestContainers(t *testing.T) {
 		return time.Now().Add(d).UTC().Format(time.RFC3339Nano) + " " + s
 	}
 	var mu sync.Mutex
-	list, reads, sinces := `[{"Id":"a","Names":["/x/lien","/authelia"],"State":"running"},{"Id":"t","Names":["/tty-1"],"State":"running"},{"Id":"n","Names":["/autre"],"State":"running"}]`, 0, []string{}
+	list, reads, sinces := `[{"Id":"a","Names":["/x/lien","/authelia"],"State":"running"},{"Id":"t","Names":["/tty-1"],"State":"running"},{"Id":"n","Names":["/autre"],"State":"running"},{"Id":"moi","Names":["/tty-idslite"],"State":"running"}]`, 0, []string{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
@@ -85,12 +85,12 @@ func TestContainers(t *testing.T) {
 			}
 		}
 	}
-	line := func(name, s string) { lines <- name + "|" + s }
+	line := func(name, s string, entries []int) { lines <- fmt.Sprint(name, "|", s, entries) }
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		Containers(ctx, docker.New(sock), 20*time.Millisecond, []Container{{"authelia", note(0), line}, {"tty-*", note(1), line}, {"absent", note(2), line}})
+		Containers(ctx, docker.New(sock), "moi", 20*time.Millisecond, []Container{{"authelia", note(0)}, {"tty-*", note(1)}, {"absent", note(2)}, {"*th*", func(error) {}}}, line)
 	}()
 	got := map[string]int{}
 	for range 3 {
@@ -104,7 +104,7 @@ func TestContainers(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 	cancel()
 	<-done
-	if len(lines) > 0 || got["authelia|ligne 2"] != 1 || got["authelia|ligne 3"] != 1 || got["tty-1|couleur"] != 1 {
+	if len(lines) > 0 || got["authelia|ligne 2[0 3]"] != 1 || got["authelia|ligne 3[0 3]"] != 1 || got["tty-1|couleur[1]"] != 1 {
 		t.Error(got, len(lines))
 	}
 	if sinces[1] == sinces[2] {
@@ -115,5 +115,67 @@ func TestContainers(t *testing.T) {
 	}
 	if h := strings.Join(health[2], " > "); h != "<nil> > aucun conteneur de ce nom" {
 		t.Error("santé : ", h)
+	}
+}
+
+// Un conteneur qui démarre et s'arrête entre deux vérifications est lu quand
+// même, à chaque fois.
+func TestShortLived(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "d.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts, run := make(chan string), 0
+	var mu sync.Mutex
+	mux := http.NewServeMux()
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `[{"Id":"b","Names":["/backup"],"State":"exited"},{"Id":"o","Names":["/old"],"State":"exited"}]`)
+	})
+	mux.HandleFunc("/containers/{id}/json", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"Config":{}}`) })
+	mux.HandleFunc("/containers/{id}/logs", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		run++
+		w.Write(frame(1, fmt.Sprintf("%s %s échec %d\n", time.Now().UTC().Format(time.RFC3339Nano), r.PathValue("id"), run)))
+	})
+	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		for {
+			select {
+			case id := <-starts:
+				fmt.Fprintf(w, `{"Action":"start","Actor":{"ID":%q}}`+"\n", id)
+				w.(http.Flusher).Flush()
+			case <-r.Context().Done():
+				return
+			}
+		}
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(l)
+	defer srv.Close()
+	lines := make(chan string, 10)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Containers(ctx, docker.New(sock), "", time.Hour, []Container{{"*", func(error) {}}}, func(name, s string, _ []int) { lines <- name + "|" + s })
+	}()
+	for i := range 2 {
+		starts <- "b"
+		select {
+		case s := <-lines:
+			if want := fmt.Sprintf("backup|b échec %d", i+1); s != want {
+				t.Errorf("%q, attendu %q", s, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("logs non lus")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if len(lines) > 0 {
+		t.Error("ligne en trop : ", <-lines)
 	}
 }

@@ -19,6 +19,7 @@ Alert text, command output and the web interface are currently in French.
 - [What it detects](#what-it-detects)
 - [Installation](#installation)
 - [Application logins](#application-logins)
+- [Keywords](#keywords)
 - [Monitoring other machines](#monitoring-other-machines)
 - [Ransomware](#ransomware)
 - [Blocking](#blocking)
@@ -42,6 +43,7 @@ Alert text, command output and the web interface are currently in French.
 | `app-bruteforce` | 5 failures in 5 min in an [application](#application-logins) such as Authelia | warning | warning | 4 h |
 | `second-factor` | 3 rejected second factors in 10 min: the password is known | critical | warning | 4 h |
 | `web-bruteforce` | 5 failures in 5 min on the IDSLite [web interface](#web-interface) | | warning | |
+| `keyword` | one of your [keywords](#keywords) in a container's log | your choice | your choice | |
 | `sudo-failure` | 1 failure | warning | warning | |
 | `login-after-bruteforce` | successful login within an hour of a brute force | critical | critical | |
 | `new-login-ip` | login from an address never seen before | warning | info | |
@@ -203,8 +205,34 @@ group named `ip` and optionally `user`. It also starts as alert only. Anchor it 
 - { name: my-app, login_failure: '^Failed login for (?P<user>\S+) from (?P<ip>\S+)$', ban: true }
 ```
 
-IDSLite only looks for logins. Keep a tool such as LoggiFly for crashes and your own
-keywords.
+## Keywords
+
+Get an alert when a container writes a word of your choice in its log:
+
+```yaml
+sources:
+  containers:
+    - name: borgmatic
+      keywords:
+        - backup failed
+        - { regex: 'exit code [1-9]\d*', severity: critical }
+    - name: "*"                       # every container
+      keywords: [panic, out of memory, { text: database is locked, cooldown: 1h }]
+      ignore: [0 errors]              # lines with this text trigger no keyword
+```
+
+- Upper and lower case are treated the same. A plain text can be anywhere in the
+  line; use `regex` for anything more precise.
+- `severity` is `warning` by default. `critical` alerts also go out during quiet
+  hours and are not rate limited.
+- After an alert, the same keyword in the same container stays quiet for `cooldown`,
+  10 minutes by default. The next alert says how many lines were skipped.
+- When several entries match a container, all their keywords and `ignore` texts apply
+  to it. Login detection keeps working: add `keywords` to the same entry.
+- Short-lived containers such as backup jobs are read too.
+- IDSLite never reads its own log, which repeats its alerts.
+- Keywords never block an address: visitors can choose part of what an application
+  logs, for example the page they ask for.
 
 ## Monitoring other machines
 
