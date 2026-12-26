@@ -127,6 +127,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	st.Load("bans", &bans)
 	d.bans = ban.New(config.Prefixes(cfg.Trusted), bans)
 	st.Load("senders", &d.senders)
+	forgetSenders(d.senders, config.Prefixes(cfg.Sources.Syslog.AllowFrom))
 
 	if cfg.Agents.Listen != "" {
 		d.agents = &agent.Server{Host: host, Allowed: d.bans.Protected, Receive: d.record, Raise: d.raise, State: st}
@@ -437,6 +438,17 @@ func (d *Daemon) count(name string) {
 	}
 	s.lines++
 	s.last = time.Now()
+}
+
+// forgetSenders oublie les machines retirées de allow_from, par exemple
+// remplacées par un agent : elles seraient signalées muettes.
+func forgetSenders(senders map[string]time.Time, allowed []netip.Prefix) {
+	for s := range senders {
+		ip, err := netip.ParseAddr(s)
+		if err != nil || !slices.ContainsFunc(allowed, func(p netip.Prefix) bool { return p.Contains(ip) }) {
+			delete(senders, s)
+		}
+	}
 }
 
 func (d *Daemon) checkSilence() {

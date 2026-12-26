@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -169,5 +170,14 @@ notify: {min_severity: info, webhook: {url: "%[4]s"}}
 	defer start()()
 	if status("203.0.113.70") != 403 || status("203.0.113.7") != 200 {
 		t.Error("blocages mal rétablis au redémarrage")
+	}
+}
+
+func TestForgetSenders(t *testing.T) {
+	now := time.Now()
+	s := map[string]time.Time{"192.168.8.1": now, "192.168.8.11": now, "10.0.0.7": now}
+	forgetSenders(s, []netip.Prefix{netip.MustParsePrefix("192.168.8.1/32"), netip.MustParsePrefix("10.0.0.0/24")})
+	if _, removed := s["192.168.8.11"]; removed || len(s) != 2 {
+		t.Error(s)
 	}
 }

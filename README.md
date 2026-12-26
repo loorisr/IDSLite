@@ -40,7 +40,7 @@ Alert text, command output and the web interface are currently in French.
 | `http-sensitive-files` | 3 files such as `/.env` or `/.git` in 5 min | info | warning | 4 h |
 | `http-exploit` | 1 request (Log4Shell, `../../`, SQL injection...) | info | critical | 24 h |
 | `http-scanner` | 1 request from a tool such as sqlmap or nikto | info | warning | 24 h |
-| `app-bruteforce` | 5 failures in 5 min in an [application](#application-logins) such as Authelia | warning | warning | 4 h |
+| `app-bruteforce` | 5 failures in 5 min in an [application](#application-logins) such as Authelia | warning | warning | 4 h, for [some applications](#other-applications) |
 | `second-factor` | 3 rejected second factors in 10 min: the password is known | critical | warning | 4 h |
 | `web-bruteforce` | 5 failures in 5 min on the IDSLite [web interface](#web-interface) | | warning | |
 | `keyword` | one of your [keywords](#keywords) in a container's log | your choice | your choice | |
@@ -55,8 +55,14 @@ An attack coming from the LAN is more serious, because it probably means that a
 machine is compromised. Scans from the Internet never stop: they are recorded and
 counted in the daily summary, but not notified.
 
-Bans only apply once [blocking](#blocking) is enabled. Every rule can be tuned or
-disabled under `rules` in the configuration.
+Bans only apply once [blocking](#blocking) is enabled. Every rule of this table except
+`keyword` can be tuned or disabled in the configuration, for example:
+
+```yaml
+rules:
+  ssh-bruteforce: { threshold: 3, window: 10m, ban: 24h, severity: critical }
+  samba-bruteforce: { enabled: false }
+```
 
 On the machine it runs on, IDSLite also reports:
 
@@ -64,9 +70,14 @@ On the machine it runs on, IDSLite also reports:
 - a system file added, changed or removed (accounts, SSH, sudo, cron, systemd...);
 - a new container, as critical if it can reach the host (privileged, Docker
   socket, `/etc`...);
+- a container that crashes, runs out of memory or becomes unhealthy: recorded in the
+  history and counted in the daily summary, but not notified by default;
 - an unknown device on the network;
 - a nearly full disk or memory, or a missing firewall rule;
 - a machine that stopped sending its logs, or an agent that went silent.
+
+Turn these off under `watch` in the configuration. To be notified of crashes too, set
+`notify.min_severity: info`; this also notifies Internet scans.
 
 The existing state is learned silently on first start, so install IDSLite on a
 clean machine. Network devices are learned for 3 days.
@@ -145,7 +156,9 @@ sources:
 ```
 
 A container that starts or restarts later is picked up within 10 seconds. If no
-container has the expected name for 2 minutes, `idslite health` reports it.
+container has the expected name for 2 minutes, `idslite health` reports it. It also
+reports a container whose log Docker cannot read (`none` logging driver), except when
+the entry is `"*"`.
 
 ### Authelia
 
@@ -309,7 +322,11 @@ How it behaves:
 
 Notes:
 
-- Do not also send that machine's logs over syslog: SSH alerts would arrive twice.
+- Do not also send that machine's logs over syslog: SSH alerts would arrive twice. If
+  you set up syslog on Proxmox or OMV first, remove
+  `/etc/rsyslog.d/10-idslite.conf` there, and the machine from `allow_from`.
+- On OMV, the agent then analyses the Samba audit: put `watch.canaries` in its own
+  configuration.
 - If the Debian VM has a firewall, open TCP port 9913 to the LAN.
 - The published image needs a 64-bit system: `dpkg --print-architecture` must print
   `arm64` or `amd64`. On 32-bit Raspberry Pi OS (`armhf`), build it locally.
@@ -463,9 +480,14 @@ open a tunnel with `ssh -L 9912:127.0.0.1:9912 USER@PI_ADDRESS`, then go to
 - `docker ps` shows `healthy` or `unhealthy`. `docker exec idslite /idslite health`
   gives the reason: missing log file, Docker or journald unreachable, notification
   rejected...
+- Problems of an [agent](#raspberry-pi-and-other-linux-hosts-an-agent) do not make the
+  main machine unhealthy. They appear in `idslite agents`, in the web interface and in
+  the daily summary.
 - `heartbeat.url` calls an external service (healthchecks.io, Uptime Kuma) as long
-  as everything works. Only that service can warn you if the whole VM stops, so it
-  must run on another machine. A Raspberry Pi is a good place for it.
+  as everything works. That service warns you if the whole VM stops, so it must run on
+  another machine. A Raspberry Pi is a good place for it.
+- An agent also warns you when the VM stops, but not during quiet hours, and only if
+  its own `notify` section has a channel.
 
 ## Commands
 
@@ -485,6 +507,7 @@ With Docker, prefix them with `docker exec`, for example
 | `idslite agent-remove NAME` | revoke a machine |
 | `idslite check-config` | validate the configuration |
 | `idslite test-notify` | send a test notification |
+| `idslite version` | installed version |
 
 ## Limitations
 
