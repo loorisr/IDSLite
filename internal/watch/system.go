@@ -6,28 +6,28 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"regexp"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/loorisr/idslite/internal/event"
+	"github.com/loorisr/idslite/internal/hostexec"
 )
 
 // System signale un disque ou une mémoire presque pleins.
 type System struct {
-	Disks             []string
-	DiskMax, MemMax   int // pourcentages
-	Raise             Raise
-	raised            map[string]bool
-	meminfo, hostname string
+	Disks           []string
+	Root            string // racine de l'hôte vue depuis un conteneur, ou ""
+	DiskMax, MemMax int    // pourcentages
+	Raise           Raise
+	raised          map[string]bool
 }
 
 func (s *System) Scan() {
 	for _, d := range s.Disks {
 		var st syscall.Statfs_t
-		if err := syscall.Statfs(d, &st); err != nil {
+		if err := syscall.Statfs(s.Root+d, &st); err != nil {
 			slog.Error("espace disque", "path", d, "err", err)
 			continue
 		}
@@ -35,11 +35,7 @@ func (s *System) Scan() {
 			s.level("Disque "+d, int((st.Blocks-st.Bfree)*100/total), s.DiskMax)
 		}
 	}
-	path := s.meminfo
-	if path == "" {
-		path = "/proc/meminfo"
-	}
-	if pct, err := memoryUsed(path); err != nil {
+	if pct, err := memoryUsed("/proc/meminfo"); err != nil {
 		slog.Error("mémoire", "err", err)
 	} else {
 		s.level("Mémoire", pct, s.MemMax)
@@ -86,6 +82,7 @@ type FirewallCheck struct {
 
 type Firewall struct {
 	Checks []FirewallCheck
+	Root   string
 	Raise  Raise
 	rules  func(table, chain string) (string, error)
 	bad    map[int]bool
@@ -96,7 +93,7 @@ func (w *Firewall) Scan() {
 		w.bad = map[int]bool{}
 	}
 	if w.rules == nil {
-		w.rules = iptables
+		w.rules = w.iptables
 	}
 	for i, c := range w.Checks {
 		out, err := w.rules(c.Table, c.Chain)
@@ -112,10 +109,10 @@ func (w *Firewall) Scan() {
 	}
 }
 
-func iptables(table, chain string) (string, error) {
+func (w *Firewall) iptables(table, chain string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "iptables", "-w", "5", "-t", table, "-S", chain).CombinedOutput()
+	out, err := hostexec.Command(ctx, w.Root, "iptables", "-w", "5", "-t", table, "-S", chain).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("%w : %s", err, strings.TrimSpace(string(out)))
 	}

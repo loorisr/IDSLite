@@ -84,6 +84,18 @@ func TestFiles(t *testing.T) {
 	r.none(t) // le motif ajouté à la configuration est appris en silence
 }
 
+func TestCanariesInContainer(t *testing.T) {
+	root, r := t.TempDir(), newRecorder()
+	os.MkdirAll(root+"/srv/nas", 0o700)
+	os.WriteFile(root+"/srv/nas/!piege.docx", []byte("x"), 0o600)
+	w := &Files{Patterns: []string{"/srv/nas/!piege.docx"}, Root: root, State: open(t, t.TempDir()), Raise: r.raise, Canaries: true}
+	w.Scan()
+	r.none(t)
+	os.Rename(root+"/srv/nas/!piege.docx", root+"/srv/nas/!piege.docx.enc")
+	w.Scan()
+	r.expect(t, "ransomware-canary", "supprimé : /srv/nas/!piege.docx")
+}
+
 func TestPortsRealListener(t *testing.T) {
 	r := newRecorder()
 	w := &Ports{Proc: "/proc", State: open(t, t.TempDir()), Raise: r.raise}
@@ -204,7 +216,7 @@ func TestDocker(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	r := newRecorder()
-	go (&Docker{Socket: sock, State: open(t, t.TempDir()), Raise: r.raise}).Run(ctx)
+	go (&Docker{Socket: sock, State: open(t, t.TempDir()), Raise: r.raise, Health: func(error) {}}).Run(ctx)
 	start := func(id string) { events <- `{"Action":"start","Actor":{"ID":"` + id + `","Attributes":{}}}` }
 	start("upd") // mise à jour d'image : silencieuse
 	start("new")

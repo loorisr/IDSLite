@@ -7,20 +7,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"time"
+
+	"github.com/loorisr/idslite/internal/hostexec"
 )
 
 const maxLine = 256 << 10
 
 // Tail suit un fichier et gère sa rotation. La lecture commence à la fin si le
 // fichier existe déjà, au début s'il apparaît plus tard.
-func Tail(ctx context.Context, path string, interval time.Duration, fn func([]byte)) {
+func Tail(ctx context.Context, path string, interval time.Duration, health func(error), fn func([]byte)) {
 	t := &tailer{path: path, fn: fn}
 	defer t.close()
 	t.open(true)
@@ -31,6 +33,11 @@ func Tail(ctx context.Context, path string, interval time.Duration, fn func([]by
 	defer tick.Stop()
 	for {
 		t.poll()
+		if t.f == nil {
+			health(errors.New("fichier absent ou illisible"))
+		} else {
+			health(nil)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -130,22 +137,26 @@ func (t *tailer) drain() {
 	}
 }
 
-// Journal suit journald pour les programmes donnés via journalctl.
-func Journal(ctx context.Context, tags []string, fn func(host, tag, msg string)) {
-	args := []string{"--follow", "--lines=0", "--output=json", "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_HOSTNAME"}
+// Journal suit journald pour les programmes donnés, avec le journalctl de
+// l'hôte : root est la racine de l'hôte vue depuis un conteneur, ou "".
+func Journal(ctx context.Context, root string, tags []string, health func(error), fn func(tag, msg string)) {
+	args := []string{"--follow", "--lines=0", "--output=json", "--output-fields=MESSAGE,SYSLOG_IDENTIFIER"}
 	for _, t := range tags {
 		args = append(args, "--identifier="+t)
 	}
 	for ctx.Err() == nil {
-		if err := journalOnce(ctx, args, fn); ctx.Err() == nil {
+		if err := journalOnce(ctx, root, args, health, fn); ctx.Err() == nil {
+			health(fmt.Errorf("journalctl arrêté : %v", err))
 			slog.Error("journalctl arrêté, nouvel essai dans 10 s", "err", err)
 			sleep(ctx, 10*time.Second)
 		}
 	}
 }
 
-func journalOnce(ctx context.Context, args []string, fn func(host, tag, msg string)) error {
-	cmd := exec.CommandContext(ctx, "journalctl", args...)
+func journalOnce(ctx context.Context, root string, args []string, health func(error), fn func(tag, msg string)) error {
+	cmd := hostexec.Command(ctx, root, "journalctl", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -153,11 +164,14 @@ func journalOnce(ctx context.Context, args []string, fn func(host, tag, msg stri
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	// Une erreur de lancement arrive tout de suite : attendre avant de conclure.
+	healthy := time.AfterFunc(3*time.Second, func() { health(nil) })
+	defer healthy.Stop()
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 0, 16<<10), maxLine)
 	for sc.Scan() {
-		if host, tag, msg, ok := journalEntry(sc.Bytes()); ok {
-			fn(host, tag, msg)
+		if tag, msg, ok := journalEntry(sc.Bytes()); ok {
+			fn(tag, msg)
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -165,23 +179,25 @@ func journalOnce(ctx context.Context, args []string, fn func(host, tag, msg stri
 		cmd.Wait()
 		return err
 	}
-	return cmd.Wait()
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("%w : %s", err, bytes.TrimSpace(stderr.Bytes()))
+	}
+	return errors.New("fin inattendue")
 }
 
-func journalEntry(b []byte) (host, tag, msg string, ok bool) {
+func journalEntry(b []byte) (tag, msg string, ok bool) {
 	var e struct {
-		Host string          `json:"_HOSTNAME"`
-		Tag  string          `json:"SYSLOG_IDENTIFIER"`
-		Msg  json.RawMessage `json:"MESSAGE"`
+		Tag string          `json:"SYSLOG_IDENTIFIER"`
+		Msg json.RawMessage `json:"MESSAGE"`
 	}
 	if json.Unmarshal(b, &e) != nil {
-		return "", "", "", false
+		return "", "", false
 	}
 	if json.Unmarshal(e.Msg, &msg) != nil {
 		// journald encode en tableau d'octets les messages non UTF-8.
 		var raw []uint16
 		if json.Unmarshal(e.Msg, &raw) != nil {
-			return "", "", "", false
+			return "", "", false
 		}
 		bs := make([]byte, len(raw))
 		for i, c := range raw {
@@ -189,7 +205,7 @@ func journalEntry(b []byte) (host, tag, msg string, ok bool) {
 		}
 		msg = string(bs)
 	}
-	return e.Host, e.Tag, msg, true
+	return e.Tag, msg, true
 }
 
 // Syslog reçoit les logs des autres machines en UDP. Le protocole n'est pas

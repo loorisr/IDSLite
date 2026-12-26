@@ -1,5 +1,6 @@
-# Configuration d'IDSLite. À copier dans /etc/idslite/config.yaml (chmod 600).
-# Après une modification : idslite check-config && systemctl restart idslite
+# Configuration d'IDSLite. À copier dans config.yaml, à côté de compose.yaml.
+# Tous les chemins sont ceux de l'hôte, même avec Docker.
+# Après une modification : docker compose restart
 
 sources:
   # Logs de cette machine (SSH, sudo...).
@@ -24,14 +25,23 @@ trusted: []
 # Blocage dans Caddy. À activer après une ou deux semaines d'observation.
 blocking:
   enabled: false
-  listen: 127.0.0.1:9911
-  # Listes publiques d'adresses malveillantes, rechargées chaque jour.
-  lists: []
-  #  - https://www.spamhaus.org/drop/drop.txt
+  listen: unix:/run/idslite-check/check.sock # ou 127.0.0.1:9911 si Caddy n'est pas dans Docker
+  # Listes publiques d'adresses malveillantes, téléchargées une fois par jour.
+  lists:
+    - https://iplists.firehol.org/files/firehol_level1.netset # réseaux criminels, dont Spamhaus DROP
+    - https://iplists.firehol.org/files/firehol_level2.netset # attaques des 48 dernières heures
+    - https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt # vues par 3 listes ou plus
+    - https://www.spamhaus.org/drop/dropv6.txt # équivalent IPv6
+    # Compte CrowdSec gratuit, voir le README :
+    # - https://UTILISATEUR:MOTDEPASSE@admin.api.crowdsec.net/v1/integrations/ID/content
 
 watch:
   ports: { enabled: true, ignore: [] }
   files: { enabled: true, extra: [] } # extra : autres fichiers, motifs * acceptés
+  # Fichiers pièges contre les ransomwares, voir le README. Un nom seul est
+  # cherché dans l'audit Samba d'OMV, un chemin complet est aussi surveillé ici.
+  canaries: []
+  #  - "!ne-pas-toucher.docx"
   docker: { enabled: true, socket: /var/run/docker.sock }
   devices: { enabled: true, learning: 72h }
   system: { enabled: true, disks: [/], disk_max: 90, memory_max: 95 }
@@ -46,10 +56,15 @@ notify:
   daily_summary: "08:00"
 
   # Garder uniquement les canaux utilisés.
+  # pushover: { token: "jeton de l'application", user: "clé utilisateur" }
   # ntfy: { server: https://ntfy.sh, topic: un-nom-long-et-secret, token: "" }
   # telegram: { token: "123:ABC", chat_id: "456" }
   # discord: { webhook: "https://discord.com/api/webhooks/..." }
   # webhook: { url: "http://192.168.8.20:8123/api/webhook/ids" }
+
+# Adresse appelée tant que tout va bien (healthchecks.io, Uptime Kuma...). Le
+# service externe prévient quand les appels s'arrêtent.
+# heartbeat: { url: "https://hc-ping.com/xxxx", interval: 5m }
 
 # Réglage des règles, voir la liste dans le README.
 # rules:

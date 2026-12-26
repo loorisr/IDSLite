@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -65,6 +66,37 @@ func TestLimits(t *testing.T) {
 	n.Alert(a)
 	if s := next(t, got); !strings.Contains(s, "w5") {
 		t.Error(s)
+	}
+}
+
+func TestPushover(t *testing.T) {
+	var got []map[string]any
+	status := 200
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]any
+		json.NewDecoder(r.Body).Decode(&m)
+		got = append(got, m)
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+	var health error
+	n := &Notifier{Targets: []Target{pushover(srv.URL, "app", "moi")}, backoff: time.Millisecond, Health: func(err error) { health = err }}
+	n.init()
+	for i, sev := range []event.Severity{event.Info, event.Warning, event.Critical} {
+		n.deliver(t.Context(), message{"titre", strings.Repeat("é", 3000), sev})
+		m := got[i]
+		if m["token"] != "app" || m["user"] != "moi" || m["priority"] != float64(i-1) || len([]rune(m["message"].(string))) != 1024 {
+			t.Errorf("%v", m)
+		}
+	}
+	if health != nil {
+		t.Error(health)
+	}
+	// Un mauvais jeton n'est pas réessayé et apparaît dans l'état de santé.
+	status, got = 400, nil
+	n.deliver(t.Context(), message{"titre", "", event.Info})
+	if len(got) != 1 || health == nil || got[0]["message"] != "titre" {
+		t.Errorf("%d essais, santé %v", len(got), health)
 	}
 }
 

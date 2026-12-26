@@ -4,11 +4,16 @@ package ban
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -169,54 +174,109 @@ func (l *List) Handler() http.Handler {
 	return mux
 }
 
-// Refresh télécharge les listes au démarrage puis chaque jour. En cas d'échec,
-// la dernière version reste active.
-func (l *List) Refresh(ctx context.Context, urls []string) {
+const (
+	refreshEvery = 24 * time.Hour // minimum imposé par CrowdSec aux comptes gratuits
+	retryEvery   = time.Hour
+)
+
+// Refresh garde les listes à jour dans dir. Le cache évite de les retélécharger
+// à chaque redémarrage et reste utilisé si une source est en panne.
+func (l *List) Refresh(ctx context.Context, dir string, urls []string, health func(error)) {
 	client := &http.Client{Timeout: time.Minute}
-	last := map[string][]ipRange{}
+	tried := map[string]time.Time{}
 	for {
-		wait := 24 * time.Hour
+		var all []ipRange
+		var missing []string
 		for _, u := range urls {
-			r, err := fetch(ctx, client, u)
-			if err != nil {
-				if ctx.Err() != nil {
-					return
+			file := cacheFile(dir, u)
+			fi, err := os.Stat(file)
+			if (err != nil || time.Since(fi.ModTime()) >= refreshEvery) && time.Since(tried[u]) >= retryEvery {
+				tried[u] = time.Now()
+				if err := download(ctx, client, u, file); err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					slog.Error("liste publique indisponible", "url", label(u), "err", err)
 				}
-				slog.Error("liste publique indisponible", "url", u, "err", err)
-				wait = 10 * time.Minute
+			}
+			r, err := readList(file)
+			if err != nil {
+				missing = append(missing, label(u))
 				continue
 			}
-			last[u] = r
-		}
-		var all []ipRange
-		for _, r := range last {
 			all = append(all, r...)
 		}
 		merged := merge(all)
-		l.public.Store(&merged)
-		slog.Info("listes publiques chargées", "plages", len(merged))
+		if p := l.public.Swap(&merged); p == nil || len(*p) != len(merged) {
+			slog.Info("listes publiques chargées", "plages", len(merged))
+		}
+		if len(missing) > 0 {
+			health(fmt.Errorf("jamais téléchargées : %s", strings.Join(missing, ", ")))
+		} else {
+			health(nil)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case <-time.After(retryEvery):
 		}
 	}
 }
 
-func fetch(ctx context.Context, c *http.Client, url string) ([]ipRange, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func cacheFile(dir, u string) string {
+	sum := sha256.Sum256([]byte(u))
+	return filepath.Join(dir, fmt.Sprintf("list-%x.txt", sum[:8]))
+}
+
+// label identifie une liste sans révéler les identifiants de son adresse.
+func label(raw string) string {
+	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, err
+		return "(adresse invalide)"
 	}
+	return u.Host + u.Path
+}
+
+func download(ctx context.Context, c *http.Client, u, file string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return errors.New("adresse invalide")
+	}
+	req.Header.Set("User-Agent", "idslite")
 	resp, err := c.Do(req)
 	if err != nil {
-		return nil, err
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return ue.Err
+		}
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("réponse %s", resp.Status)
+		return fmt.Errorf("réponse %s", resp.Status)
 	}
-	return parseList(resp.Body)
+	f, err := os.OpenFile(file+".tmp", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(f, io.LimitReader(resp.Body, maxListSize))
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	// Ne remplacer une bonne version que par une autre.
+	if _, err := readList(file + ".tmp"); err != nil {
+		return err
+	}
+	return os.Rename(file+".tmp", file)
+}
+
+func readList(file string) ([]ipRange, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return parseList(f)
 }
 
 // parseList lit une adresse ou un préfixe par ligne, commentaires # et ; admis.

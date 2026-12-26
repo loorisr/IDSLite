@@ -58,6 +58,27 @@ func TestMessage(t *testing.T) {
 	}
 }
 
+// Lignes produites par Samba 4.19 avec les options d'audit d'OMV.
+func TestSambaAudit(t *testing.T) {
+	const p = "loris|192.168.8.20|pc|/srv/nas/docs|docs|"
+	tests := []struct{ in, from, to string }{
+		{p + "renameat|ok|/srv/nas/docs/a/rapport.docx|/srv/nas/docs/a/rapport.docx.lockbit", "docs/a/rapport.docx", "docs/a/rapport.docx.lockbit"},
+		{p + "unlinkat|ok|/srv/nas/docs/a/rapport.docx", "docs/a/rapport.docx", ""},
+		{p + "renameat|ok|/srv/nas/docs/c.txt|/srv/nas/docs/.recycle/loris/c.txt", "docs/c.txt", ""},
+		{p + "mkdirat|ok|/srv/nas/docs/x", "", ""},
+		{p + "connect|fail (Permission denied)|docs", "", ""},
+		{"x|y", "", ""},
+	}
+	for _, tt := range tests {
+		ev, ok := Message("omv", "smbd_audit", tt.in)
+		if ok != (tt.from != "") {
+			t.Errorf("%s : ok = %v", tt.in, ok)
+		} else if ok && (ev.Kind != event.FileOp || ev.Path != tt.from || ev.NewPath != tt.to || ev.User != "loris" || ev.IP.String() != "192.168.8.20") {
+			t.Errorf("%s : %+v", tt.in, ev)
+		}
+	}
+}
+
 func TestSyslog(t *testing.T) {
 	tests := []struct{ in, host, tag, msg string }{
 		{"<38>Dec 26 13:03:16 pve sshd[12]: Failed x", "pve", "sshd", "Failed x"},
@@ -93,6 +114,7 @@ func TestCaddy(t *testing.T) {
 
 func FuzzParse(f *testing.F) {
 	f.Add("<38>1 2026-12-26T13:03:16Z omv smbd 12 ID [a b=\"x\"] Auth: y")
+	f.Add("<189>Dec 26 13:03:16 omv smbd_audit: a|1.2.3.4|m|/p|s|renameat|ok|/p/a.b|/p/c.d")
 	f.Add("Dec 26 13:03:16 vm sshd[1]: Failed password for a from 1.2.3.4 port 1 ssh2")
 	f.Fuzz(func(t *testing.T, s string) {
 		if h, tag, msg, ok := Syslog(s); ok {

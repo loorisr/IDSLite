@@ -1,4 +1,4 @@
-// Package notify envoie les alertes vers ntfy, Telegram, Discord ou un webhook.
+// Package notify envoie les alertes vers ntfy, Pushover, Telegram, Discord ou un webhook.
 package notify
 
 import (
@@ -43,9 +43,31 @@ func post(ctx context.Context, c *http.Client, u string, body []byte, header map
 	defer resp.Body.Close()
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("réponse %s : %s", resp.Status, msg)
+		return statusError{resp.StatusCode, string(msg)}
 	}
 	return nil
+}
+
+type statusError struct {
+	code int
+	msg  string
+}
+
+func (e statusError) Error() string { return fmt.Sprintf("réponse %d : %s", e.code, e.msg) }
+
+// permanent : un mauvais jeton ne deviendra pas valide en réessayant.
+func permanent(err error) bool {
+	var s statusError
+	return errors.As(err, &s) && s.code/100 == 4 && s.code != http.StatusTooManyRequests
+}
+
+// limit respecte la taille maximale de chaque service, qui refuserait sinon
+// tout le message.
+func limit(s string, max int) string {
+	if r := []rune(s); len(r) > max {
+		return string(r[:max-1]) + "…"
+	}
+	return s
 }
 
 func postJSON(ctx context.Context, c *http.Client, u string, v any, header map[string]string) error {
@@ -69,7 +91,7 @@ func Ntfy(server, topic, token string) Target {
 		if body == "" {
 			body = title
 		}
-		return postJSON(ctx, c, server, map[string]any{"topic": topic, "title": title, "message": body, "priority": 3 + int(sev)}, h)
+		return postJSON(ctx, c, server, map[string]any{"topic": topic, "title": title, "message": limit(body, 1300), "priority": 3 + int(sev)}, h)
 	}}
 }
 
@@ -78,13 +100,29 @@ func Telegram(token, chat string) Target { return telegram("https://api.telegram
 func telegram(base, token, chat string) Target {
 	return Target{"telegram", func(ctx context.Context, c *http.Client, title, body string, _ event.Severity) error {
 		return postJSON(ctx, c, base+"/bot"+token+"/sendMessage",
-			map[string]any{"chat_id": chat, "text": title + "\n" + body, "link_preview_options": map[string]bool{"is_disabled": true}}, nil)
+			map[string]any{"chat_id": chat, "text": limit(title+"\n"+body, 4000), "link_preview_options": map[string]bool{"is_disabled": true}}, nil)
+	}}
+}
+
+// Pushover envoie les alertes critiques en priorité haute, qui sonne même
+// pendant les heures calmes du téléphone.
+func Pushover(token, user string) Target {
+	return pushover("https://api.pushover.net/1/messages.json", token, user)
+}
+
+func pushover(api, token, user string) Target {
+	return Target{"pushover", func(ctx context.Context, c *http.Client, title, body string, sev event.Severity) error {
+		if body == "" {
+			body = title
+		}
+		return postJSON(ctx, c, api, map[string]any{"token": token, "user": user,
+			"title": limit(title, 250), "message": limit(body, 1024), "priority": int(sev) - 1}, nil)
 	}}
 }
 
 func Discord(webhook string) Target {
 	return Target{"discord", func(ctx context.Context, c *http.Client, title, body string, _ event.Severity) error {
-		return postJSON(ctx, c, webhook, map[string]any{"content": event.Clean(title, 200) + "\n```\n" + body + "\n```", "allowed_mentions": map[string]any{"parse": []string{}}}, nil)
+		return postJSON(ctx, c, webhook, map[string]any{"content": limit(title, 200) + "\n```\n" + limit(body, 1700) + "\n```", "allowed_mentions": map[string]any{"parse": []string{}}}, nil)
 	}}
 }
 
@@ -119,6 +157,7 @@ type Notifier struct {
 	QuietStart time.Duration // heure locale depuis minuit ; égal à QuietEnd si désactivé
 	QuietEnd   time.Duration
 	MaxPerHour int // les alertes critiques ne sont pas limitées
+	Health     func(error)
 
 	client  http.Client
 	queue   chan message
@@ -139,6 +178,9 @@ func (n *Notifier) init() {
 	n.queue = make(chan message, 200)
 	if n.now == nil {
 		n.now = time.Now
+	}
+	if n.Health == nil {
+		n.Health = func(error) {}
 	}
 	if n.backoff == 0 {
 		n.backoff = 10 * time.Second
@@ -207,25 +249,30 @@ func (n *Notifier) enqueue(m message) {
 
 func (n *Notifier) deliver(ctx context.Context, m message) {
 	var wg sync.WaitGroup
-	for _, t := range n.Targets {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	errs := make([]error, len(n.Targets))
+	for i, t := range n.Targets {
+		wg.Go(func() {
 			for try := range 4 {
 				err := t.send(ctx, &n.client, m.title, m.body, m.sev)
+				errs[i] = nil
 				if err == nil {
 					return
 				}
+				errs[i] = fmt.Errorf("%s : %w", t.Name, err)
 				slog.Error("notification échouée", "canal", t.Name, "essai", try+1, "err", err)
+				if permanent(err) {
+					return
+				}
 				select {
 				case <-ctx.Done():
 					return
 				case <-time.After(n.backoff << try):
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
+	n.Health(errors.Join(errs...))
 }
 
 // Test envoie un message à chaque canal et renvoie les erreurs.

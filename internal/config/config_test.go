@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,16 @@ func TestRuleOverride(t *testing.T) {
 	}
 }
 
+func TestCanaries(t *testing.T) {
+	c, err := Parse([]byte("watch: {canaries: ['!nas.docx', '/srv/docker/!local.docx']}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(c.LocalCanaries(), c.canaryNames()); got != "[/srv/docker/!local.docx] [!nas.docx !local.docx]" {
+		t.Error(got)
+	}
+}
+
 func TestInvalid(t *testing.T) {
 	for in, want := range map[string]string{
 		"blockin: {}":                                      "blockin",
@@ -43,6 +54,8 @@ func TestInvalid(t *testing.T) {
 		"trusted: [1.2.3]":                                 "adresse ou réseau",
 		"notify: {quiet_hours: '23h'}":                     "quiet_hours",
 		"notify: {daily_summary: '25:00'}":                 "daily_summary",
+		"notify: {pushover: {user: a}}":                    "pushover",
+		"heartbeat: {url: kuma.lan}":                       "heartbeat",
 		"notify: {telegram: {token: a}}":                   "telegram",
 		"notify: {min_severity: haute}":                    "sévérité",
 		"watch: {firewall: [{chain: INPUT, expect: '('}]}": "firewall",

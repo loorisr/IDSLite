@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -49,8 +50,9 @@ const (
 	NewLoginIP           = "new-login-ip"
 )
 
-// DefaultRules renvoie les règles intégrées.
-func DefaultRules() []Rule {
+// DefaultRules renvoie les règles intégrées. canaries contient les noms des
+// fichiers pièges.
+func DefaultRules(canaries []string) []Rule {
 	const (
 		info, warn, crit = event.Info, event.Warning, event.Critical
 		m, h             = time.Minute, time.Hour
@@ -74,9 +76,42 @@ func DefaultRules() []Rule {
 			title: "Tentative d'exploitation web", match: matchExploit},
 		{Name: "http-scanner", Threshold: 1, Window: m, Ban: 24 * h, Severity: info, Local: warn,
 			title: "Outil de scan web", match: matchScanner},
+		{Name: "ransomware-canary", Threshold: 1, Window: m, Severity: crit, Local: crit,
+			title: "RANSOMWARE POSSIBLE : fichier piège touché", match: matchCanary(canaries)},
+		{Name: "ransomware-rename", Threshold: 10, Window: m, Severity: crit, Local: crit, Distinct: true,
+			title: "RANSOMWARE POSSIBLE : extensions changées en série", match: matchExtension},
+		{Name: "samba-mass-delete", Threshold: 100, Window: m, Severity: warn, Local: warn, Distinct: true,
+			title: "Suppression massive de fichiers", match: matchDelete},
 		{Name: LoginAfterBruteforce, Severity: crit, Local: crit, title: "Connexion RÉUSSIE après une force brute"},
 		{Name: NewLoginIP, Severity: warn, Local: info, title: "Connexion depuis une nouvelle adresse"},
 	}
+}
+
+func matchCanary(names []string) func(*event.Event) (string, bool) {
+	return func(e *event.Event) (string, bool) {
+		return e.Path, e.Kind == event.FileOp && (slices.Contains(names, path.Base(e.Path)) || e.NewPath != "" && slices.Contains(names, path.Base(e.NewPath)))
+	}
+}
+
+// temporary couvre les renommages normaux : enregistrement par Office,
+// téléchargements, synchronisation, copies de sauvegarde, rotation.
+var temporary = regexp.MustCompile(`(?i)^\.(?:te?mp|part(?:ial)?~?|crdownload|download|bak|old|orig|sw[op]|lock|filepart|\d+|gz)$`)
+
+// matchExtension retient a.docx -> a.docx.xyz et a.docx -> 9f3c.xyz.
+func matchExtension(e *event.Event) (string, bool) {
+	if e.Kind != event.FileOp || e.NewPath == "" {
+		return "", false
+	}
+	from, to, name := path.Ext(e.Path), path.Ext(e.NewPath), path.Base(e.Path)
+	if from == "" || to == "" || strings.EqualFold(from, to) || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "~") ||
+		temporary.MatchString(from) || temporary.MatchString(to) {
+		return "", false
+	}
+	return e.Path + " -> " + to, true
+}
+
+func matchDelete(e *event.Event) (string, bool) {
+	return e.Path, e.Kind == event.FileOp && e.NewPath == ""
 }
 
 // matchHTTPLogin se limite à POST : navigateurs, WebDAV et applications mobiles
@@ -235,6 +270,9 @@ func (e *Engine) Process(ev event.Event) []event.Alert {
 
 func (r *Rule) alert(ev *event.Event, now time.Time, detail string) event.Alert {
 	a := event.Alert{Time: now, Rule: r.Name, Severity: r.Severity, Host: ev.Host, Title: r.title, Detail: detail, Ban: r.Ban}
+	if ev.Kind == event.FileOp {
+		a.Detail += "\nUtilisateur Samba : " + ev.User
+	}
 	if ev.IP.IsValid() {
 		a.IP = ev.IP.String()
 		if event.IsLocal(ev.IP) {

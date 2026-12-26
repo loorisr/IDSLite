@@ -47,17 +47,23 @@ type filesState struct {
 // Files signale les fichiers ajoutés, modifiés ou supprimés.
 type Files struct {
 	Patterns []string
+	Root     string // racine de l'hôte vue depuis un conteneur, ou ""
 	State    State
 	Raise    Raise
+	Canaries bool // fichiers pièges plutôt que fichiers système
 
 	st *filesState
 }
 
 func (w *Files) Scan() {
+	name, rule, title := "files", "file-change", "Fichier système modifié"
+	if w.Canaries {
+		name, rule, title = "canaries", "ransomware-canary", "RANSOMWARE POSSIBLE : fichier piège touché"
+	}
 	first := w.st == nil
 	if first {
 		w.st = &filesState{}
-		w.State.Load("files", w.st)
+		w.State.Load(name, w.st)
 		if w.st.Files == nil {
 			w.st.Files = map[string]fileSig{}
 		}
@@ -66,16 +72,17 @@ func (w *Files) Scan() {
 	learned := map[string]bool{} // fichiers d'un motif ajouté à la configuration
 	failed := map[string]bool{}
 	for _, pat := range w.Patterns {
-		paths, err := filepath.Glob(pat)
+		paths, err := filepath.Glob(w.Root + pat)
 		if err != nil {
 			slog.Error("motif invalide", "pattern", pat, "err", err)
 			continue
 		}
-		for _, p := range paths {
+		for _, full := range paths {
+			p := strings.TrimPrefix(full, w.Root)
 			if _, done := cur[p]; done {
 				continue
 			}
-			sig, ok, err := signature(p, w.st.Files[p])
+			sig, ok, err := signature(full, w.st.Files[p])
 			if err != nil {
 				failed[p] = true
 				if first {
@@ -122,7 +129,7 @@ func (w *Files) Scan() {
 	}
 	w.st.Files, w.st.Patterns = cur, w.Patterns
 	if dirty {
-		w.State.Save("files", w.st)
+		w.State.Save(name, w.st)
 	}
 	if len(changes) > 0 {
 		slices.Sort(changes)
@@ -130,7 +137,7 @@ func (w *Files) Scan() {
 		if n > 10 {
 			changes = append(changes[:10], fmt.Sprintf("et %d autres", n-10))
 		}
-		w.Raise(alert(event.Critical, "file-change", "Fichier système modifié", strings.Join(changes, "\n")))
+		w.Raise(alert(event.Critical, rule, title, strings.Join(changes, "\n")))
 	}
 }
 

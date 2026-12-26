@@ -21,9 +21,9 @@ import (
 // dotés de privilèges dangereux.
 type Docker struct {
 	Socket string
-	Host   string
 	State  State
 	Raise  Raise
+	Health func(error)
 
 	client *http.Client
 	known  map[string]bool // nom|image|risques
@@ -51,6 +51,7 @@ func (d *Docker) Run(ctx context.Context) {
 		if connected {
 			failing = false
 		}
+		d.Health(fmt.Errorf("connexion perdue : %v", err))
 		if !failing {
 			slog.Error("connexion à Docker perdue, nouvel essai toutes les 10 s", "err", err)
 			failing = true
@@ -112,6 +113,7 @@ func (d *Docker) follow(ctx context.Context) (connected bool, err error) {
 		d.State.Save("containers", d.known)
 	}
 
+	d.Health(nil)
 	dec := json.NewDecoder(events)
 	for {
 		var ev struct {

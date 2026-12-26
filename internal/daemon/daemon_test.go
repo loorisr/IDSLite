@@ -86,15 +86,33 @@ notify: {min_severity: info, webhook: {url: "%[4]s"}}
 		}
 	}
 
+	health := func() int {
+		c := http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", dir+"/s")
+		}}}
+		resp, err := c.Get("http://x/health")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
 	stop := start()
 	if status("203.0.113.7") != 200 {
 		t.Fatal("bloquée avant l'attaque")
+	}
+	if health() != 503 {
+		t.Error("le journal de Caddy est absent : la santé devrait être mauvaise")
 	}
 	line := `{"request":{"client_ip":"203.0.113.7","method":"GET","uri":"/cgi-bin/x/bin/sh"},"status":404}` + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "access.log"), []byte(line), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	expect("exploitation web", "203.0.113.7 (bloquée)")
+	if health() != 200 {
+		t.Error("santé mauvaise alors que tout fonctionne")
+	}
 	if status("203.0.113.7") != 403 || status("203.0.113.8") != 200 {
 		t.Error("blocage incorrect")
 	}

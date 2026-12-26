@@ -1,8 +1,12 @@
 package ban
 
 import (
+	"context"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +69,56 @@ func TestPublicList(t *testing.T) {
 	}
 	if _, err := parseList(strings.NewReader("<html>erreur</html>")); err == nil {
 		t.Error("page HTML acceptée comme liste")
+	}
+}
+
+func TestRefreshUsesCache(t *testing.T) {
+	hits, status, body := 0, 200, "198.51.100.0/24\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if u, p, _ := r.BasicAuth(); u != "usr" || p != "SECRET" {
+			t.Errorf("identifiants non transmis : %q", u)
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	u, dir := strings.Replace(srv.URL, "://", "://usr:SECRET@", 1)+"/v1/content", t.TempDir()
+	refresh := func() (*List, error) {
+		l, got := New(nil, nil), make(chan error, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go l.Refresh(ctx, dir, []string{u}, func(err error) { got <- err })
+		return l, <-got
+	}
+	for range 3 { // trois démarrages dans la journée
+		if l, err := refresh(); err != nil || !l.Blocked(ip("198.51.100.7")) {
+			t.Fatal("liste non chargée", err)
+		}
+	}
+	if hits != 1 {
+		t.Errorf("%d téléchargements au lieu d'un", hits)
+	}
+	// Le lendemain, la source répond mal : l'ancienne version reste active.
+	for _, bad := range []struct {
+		status int
+		body   string
+	}{{429, "x"}, {200, "<html>maintenance</html>"}} {
+		status, body = bad.status, bad.body
+		old := time.Now().Add(-25 * time.Hour)
+		if err := os.Chtimes(cacheFile(dir, u), old, old); err != nil {
+			t.Fatal(err)
+		}
+		if l, err := refresh(); err != nil || !l.Blocked(ip("198.51.100.7")) {
+			t.Errorf("liste perdue après %+v : %v", bad, err)
+		}
+	}
+	if hits != 3 {
+		t.Errorf("%d téléchargements", hits)
+	}
+	os.Remove(cacheFile(dir, u))
+	if _, err := refresh(); err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("%v", err)
 	}
 }
 

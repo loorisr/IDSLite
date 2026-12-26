@@ -15,6 +15,8 @@ import (
 	"runtime/debug"
 	"strings"
 	"syscall"
+	"time"
+	_ "time/tzdata" // l'image Docker n'a pas de base de fuseaux
 
 	"github.com/loorisr/idslite/internal/config"
 	"github.com/loorisr/idslite/internal/daemon"
@@ -27,12 +29,17 @@ const usage = `Usage : idslite [-config fichier] <commande>
   run               lancer la surveillance
   check-config      vérifier la configuration
   test-notify       envoyer une notification de test
+  health            code de sortie 0 si tout fonctionne (pour Docker)
   status            état, sources et compteurs
   alerts [n]        les n dernières alertes (20 par défaut)
   bans              adresses bloquées
   ban IP [durée]    bloquer une adresse (24h par défaut)
   unban IP          débloquer une adresse
+  version
 `
+
+// version est fixée à la compilation.
+var version = "dev"
 
 func main() {
 	path := flag.String("config", "/etc/idslite/config.yaml", "fichier de configuration")
@@ -48,6 +55,10 @@ func command(path string, args []string) error {
 	if len(args) == 0 {
 		flag.Usage()
 		os.Exit(2)
+	}
+	if args[0] == "version" {
+		fmt.Println(version)
+		return nil
 	}
 	cfg, err := config.Load(path)
 	if err != nil {
@@ -89,6 +100,8 @@ func command(path string, args []string) error {
 			return fmt.Errorf("nombre invalide : %q", args[1])
 		}
 		return alerts(cfg.StateDir, n)
+	case "health":
+		return admin(ctx, cfg.Socket, http.MethodGet, "/health", nil)
 	case "status":
 		return admin(ctx, cfg.Socket, http.MethodGet, "/status", nil)
 	case "bans":
@@ -124,7 +137,7 @@ func alerts(dir string, n int) error {
 }
 
 func admin(ctx context.Context, socket, method, path string, q url.Values) error {
-	c := http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+	c := http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}}}
 	req, err := http.NewRequestWithContext(ctx, method, "http://idslite"+path+"?"+q.Encode(), nil)

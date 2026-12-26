@@ -40,7 +40,7 @@ var (
 )
 
 // JournalTags liste les programmes compris par Message.
-var JournalTags = []string{"sshd", "sshd-session", "dropbear", "pvedaemon", "pveproxy", "proxmox-backup-api", "proxmox-backup-proxy", "smbd", "sudo", "dnsmasq-dhcp"}
+var JournalTags = []string{"sshd", "sshd-session", "dropbear", "pvedaemon", "pveproxy", "proxmox-backup-api", "proxmox-backup-proxy", "smbd", "smbd_audit", "sudo", "dnsmasq-dhcp"}
 
 // Addr accepte les formes ip, ip:port, [ip]:port et ::ffff:ip.
 func Addr(s string) (netip.Addr, bool) {
@@ -185,6 +185,8 @@ func Message(host, tag, msg string) (event.Event, bool) {
 				}
 			}
 		}
+	case "smbd_audit":
+		return sambaAudit(ev, msg)
 	case "sudo":
 		if m := sudoFailed.FindStringSubmatch(msg); m != nil {
 			ev.Kind, ev.Service, ev.User = event.AuthFail, "sudo", event.Clean(m[1], 64)
@@ -209,6 +211,38 @@ func Message(host, tag, msg string) (event.Event, bool) {
 		return ev, false
 	}
 	ev.IP, ev.User = ip, event.Clean(ev.User, 64)
+	return ev, true
+}
+
+// sambaAudit lit le module full_audit tel qu'OMV le configure :
+// utilisateur|adresse|machine|racine|partage|opération|ok|chemin[|nouveau chemin]
+func sambaAudit(ev event.Event, msg string) (event.Event, bool) {
+	f := strings.Split(strings.TrimSpace(msg), "|")
+	if len(f) < 8 || f[6] != "ok" {
+		return ev, false
+	}
+	ip, ok := Addr(f[1])
+	if !ok {
+		return ev, false
+	}
+	name := func(p string) string {
+		return f[4] + "/" + strings.TrimPrefix(strings.TrimPrefix(p, f[3]), "/")
+	}
+	ev.Kind, ev.Service, ev.IP, ev.User = event.FileOp, "samba", ip, event.Clean(f[0], 64)
+	switch f[5] {
+	case "renameat", "rename":
+		if len(f) != 9 {
+			return ev, false
+		}
+		ev.Path, ev.NewPath = name(f[7]), name(f[8])
+		if strings.Contains(ev.NewPath, "/.recycle/") { // corbeille d'OMV : c'est une suppression
+			ev.NewPath = ""
+		}
+	case "unlinkat", "unlink":
+		ev.Path = name(f[7])
+	default:
+		return ev, false
+	}
 	return ev, true
 }
 

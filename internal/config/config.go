@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"net/url"
 	"os"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -24,6 +26,15 @@ import (
 type Config struct {
 	StateDir string `yaml:"state_dir"`
 	Socket   string `yaml:"socket"`
+
+	// HostRoot est la racine de l'hôte vue depuis le conteneur. L'image la fixe
+	// par IDSLITE_HOST_ROOT ; les chemins de ce fichier restent ceux de l'hôte.
+	HostRoot string `yaml:"-"`
+
+	Heartbeat struct {
+		URL      string        `yaml:"url"`
+		Interval time.Duration `yaml:"interval"`
+	} `yaml:"heartbeat"`
 
 	Sources struct {
 		Journal bool   `yaml:"journal"`
@@ -52,7 +63,8 @@ type Config struct {
 			Enabled bool     `yaml:"enabled"`
 			Extra   []string `yaml:"extra"`
 		} `yaml:"files"`
-		Docker struct {
+		Canaries []string `yaml:"canaries"`
+		Docker   struct {
 			Enabled bool   `yaml:"enabled"`
 			Socket  string `yaml:"socket"`
 		} `yaml:"docker"`
@@ -83,6 +95,10 @@ type Config struct {
 			Topic  string `yaml:"topic"`
 			Token  string `yaml:"token"`
 		} `yaml:"ntfy"`
+		Pushover struct {
+			Token string `yaml:"token"`
+			User  string `yaml:"user"`
+		} `yaml:"pushover"`
 		Telegram struct {
 			Token  string `yaml:"token"`
 			ChatID string `yaml:"chat_id"`
@@ -141,7 +157,8 @@ func Prefixes(ps []Prefix) []netip.Prefix {
 }
 
 func defaults() *Config {
-	c := &Config{StateDir: "/var/lib/idslite", Socket: "/run/idslite/idslite.sock"}
+	c := &Config{StateDir: "/var/lib/idslite", Socket: "/run/idslite/idslite.sock", HostRoot: os.Getenv("IDSLITE_HOST_ROOT")}
+	c.Heartbeat.Interval = 5 * time.Minute
 	c.Sources.Syslog.SilenceAfter = 24 * time.Hour
 	c.Blocking.Listen = "127.0.0.1:9911"
 	c.Watch.Docker.Socket = "/var/run/docker.sock"
@@ -153,14 +170,14 @@ func defaults() *Config {
 	return c
 }
 
-func Load(path string) (*Config, error) {
-	b, err := os.ReadFile(path)
+func Load(file string) (*Config, error) {
+	b, err := os.ReadFile(file)
 	if err != nil {
 		return nil, err
 	}
 	c, err := Parse(b)
 	if err != nil {
-		return nil, fmt.Errorf("%s : %w", path, err)
+		return nil, fmt.Errorf("%s : %w", file, err)
 	}
 	return c, nil
 }
@@ -189,7 +206,7 @@ func (c *Config) validate() error {
 	}
 
 	names := []string{}
-	for _, r := range detect.DefaultRules() {
+	for _, r := range detect.DefaultRules(nil) {
 		names = append(names, r.Name)
 	}
 	for n, r := range c.Rules {
@@ -208,6 +225,14 @@ func (c *Config) validate() error {
 		if !strings.HasPrefix(p, "/") {
 			fail("watch.files.extra : chemin absolu attendu (%q)", p)
 		}
+	}
+	for _, u := range append(slices.Clone(c.Blocking.Lists), c.Heartbeat.URL) {
+		if p, err := url.Parse(u); u != "" && (err != nil || p.Host == "" || p.Scheme != "https" && p.Scheme != "http") {
+			fail("blocking.lists et heartbeat.url : adresse http(s) attendue")
+		}
+	}
+	if c.Heartbeat.Interval < 10*time.Second {
+		fail("heartbeat.interval doit être d'au moins 10s")
 	}
 	for _, f := range c.Watch.Firewall {
 		re, err := regexp.Compile("(?m)" + f.Expect)
@@ -241,6 +266,9 @@ func (c *Config) validate() error {
 	if (n.Telegram.Token == "") != (n.Telegram.ChatID == "") {
 		fail("notify.telegram : token et chat_id vont ensemble")
 	}
+	if (n.Pushover.Token == "") != (n.Pushover.User == "") {
+		fail("notify.pushover : token et user vont ensemble")
+	}
 	if n.Ntfy.Topic == "" && (n.Ntfy.Server != "" || n.Ntfy.Token != "") {
 		fail("notify.ntfy : topic manquant")
 	}
@@ -252,9 +280,23 @@ func clock(s string) (time.Duration, error) {
 	return time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute, err
 }
 
+// LocalCanaries renvoie les pièges désignés par un chemin complet, surveillés
+// sur cette machine. Les autres ne sont cherchés que dans l'audit Samba.
+func (c *Config) LocalCanaries() []string {
+	return slices.DeleteFunc(slices.Clone(c.Watch.Canaries), func(p string) bool { return !strings.HasPrefix(p, "/") })
+}
+
+func (c *Config) canaryNames() []string {
+	var out []string
+	for _, p := range c.Watch.Canaries {
+		out = append(out, path.Base(p))
+	}
+	return out
+}
+
 // DetectRules renvoie les règles intégrées avec les réglages de l'utilisateur.
 func (c *Config) DetectRules() []detect.Rule {
-	rules := detect.DefaultRules()
+	rules := detect.DefaultRules(c.canaryNames())
 	for i := range rules {
 		r, o := &rules[i], c.Rules[rules[i].Name]
 		r.Enabled = o.Enabled == nil || *o.Enabled
@@ -282,6 +324,9 @@ func (c *Config) Notifier() *notify.Notifier {
 			t.Server = "https://ntfy.sh"
 		}
 		n.Targets = append(n.Targets, notify.Ntfy(t.Server, t.Topic, t.Token))
+	}
+	if t := c.Notify.Pushover; t.Token != "" {
+		n.Targets = append(n.Targets, notify.Pushover(t.Token, t.User))
 	}
 	if t := c.Notify.Telegram; t.Token != "" {
 		n.Targets = append(n.Targets, notify.Telegram(t.Token, t.ChatID))

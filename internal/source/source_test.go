@@ -1,7 +1,6 @@
 package source
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,11 +52,11 @@ func TestTail(t *testing.T) {
 }
 
 func TestJournalEntry(t *testing.T) {
-	host, tag, msg, ok := journalEntry([]byte(`{"_HOSTNAME":"vm","SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Invalid user a"}`))
-	if !ok || fmt.Sprint(host, tag, msg) != "vm sshd Invalid user a" && msg != "Invalid user a" {
-		t.Error(host, tag, msg, ok)
+	tag, msg, ok := journalEntry([]byte(`{"SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Invalid user a"}`))
+	if !ok || tag != "sshd" || msg != "Invalid user a" {
+		t.Error(tag, msg, ok)
 	}
-	if _, _, msg, ok = journalEntry([]byte(`{"SYSLOG_IDENTIFIER":"sshd","MESSAGE":[72,105,255]}`)); !ok || msg != "Hi\xff" {
+	if _, msg, ok = journalEntry([]byte(`{"SYSLOG_IDENTIFIER":"sshd","MESSAGE":[72,105,255]}`)); !ok || msg != "Hi\xff" {
 		t.Errorf("message binaire : %q %v", msg, ok)
 	}
 }

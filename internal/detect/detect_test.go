@@ -12,7 +12,7 @@ import (
 type clock struct{ t time.Time }
 
 func newEngine() (*Engine, *clock) {
-	rules := DefaultRules()
+	rules := DefaultRules([]string{"!piege.docx"})
 	for i := range rules {
 		rules[i].Enabled = true
 	}
@@ -115,7 +115,7 @@ func TestNewLoginOnce(t *testing.T) {
 	if !changed || len(known) != 1 {
 		t.Fatal(known, changed)
 	}
-	if a := New(DefaultRules(), known).Process(ok); a != nil {
+	if a := New(DefaultRules([]string{"!piege.docx"}), known).Process(ok); a != nil {
 		t.Error("connexion oubliée après redémarrage")
 	}
 }
@@ -143,6 +143,51 @@ func TestHTTP(t *testing.T) {
 		{"nextcloud", []event.Event{get(ip, "/remote.php/dav/files/loris/a..b/config.json.txt", 207), get(ip, "/ocs/v2.php/apps/x?format=json", 200), get(ip, "/index.php/apps/files/?dir=/&fileid=3", 200)}, "[]"},
 		{"let's encrypt", []event.Event{get(ip, "/.well-known/acme-challenge/x", 404), get(ip, "/.well-known/carddav", 301), get(ip, "/.well-known/caldav", 301)}, "[]"},
 		{"home assistant", []event.Event{get(ip, "/api/websocket", 101), get(ip, "/api/config/config_entries", 200), get(ip, "/static/translations/config/fr.json", 200)}, "[]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e, _ := newEngine()
+			var got []event.Alert
+			for _, ev := range tt.evs {
+				got = append(got, e.Process(ev)...)
+			}
+			if fmt.Sprint(names(got)) != tt.want {
+				t.Errorf("%+v, attendu %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRansomware(t *testing.T) {
+	file := func(from, to string) event.Event {
+		return event.Event{Kind: event.FileOp, Service: "samba", Host: "omv", User: "loris", IP: netip.MustParseAddr("192.168.8.20"), Path: from, NewPath: to}
+	}
+	each := func(n int, from, to string) []event.Event {
+		return repeat(n, func(i int) event.Event {
+			e := file(fmt.Sprintf(from, i), "")
+			if to != "" {
+				e.NewPath = fmt.Sprintf(to, i)
+			}
+			return e
+		})
+	}
+	tests := []struct {
+		name string
+		evs  []event.Event
+		want string
+	}{
+		{"extension ajoutée", each(12, "docs/%d.docx", "docs/%d.docx.lockbit"), "[ransomware-rename]"},
+		{"nom entièrement remplacé", each(12, "docs/%d.docx", "docs/a9f%d.basta"), "[ransomware-rename]"},
+		{"copie chiffrée puis suppression", each(120, "docs/%d.docx", ""), "[samba-mass-delete]"},
+		{"piège renommé", []event.Event{file("docs/!piege.docx", "docs/!piege.docx.x")}, "[ransomware-canary]"},
+		{"piège supprimé", []event.Event{file("docs/!piege.docx", "")}, "[ransomware-canary]"},
+		// Usages normaux.
+		{"tri de photos", each(200, "photos/IMG_%d.JPG", "photos/2026/vacances-%d.jpg"), "[]"},
+		{"Office", append(each(50, "docs/%d.docx", "docs/%d.tmp"), each(50, "docs/%d.tmp", "docs/%d.docx")...), "[]"},
+		{"téléchargements", each(50, "dl/%d.iso.part", "dl/%d.iso"), "[]"},
+		{"synchronisation", each(50, "s/.syncthing.%d.pdf.tmp", "s/%d.pdf"), "[]"},
+		{"petit dossier supprimé", each(60, "vieux/%d.txt", ""), "[]"},
+		{"quelques conversions", each(5, "m/%d.md", "m/%d.txt"), "[]"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

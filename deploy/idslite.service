@@ -9,8 +9,9 @@ Restart=always
 RestartSec=5
 StateDirectory=idslite
 StateDirectoryMode=0700
-RuntimeDirectory=idslite
-RuntimeDirectoryMode=0700
+# idslite-check est lisible par Caddy ; le socket d'administration reste réservé à root.
+RuntimeDirectory=idslite idslite-check
+RuntimeDirectoryMode=0755
 
 # Plafond pour IDSLite et journalctl réunis.
 MemoryMax=100M

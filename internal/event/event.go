@@ -15,6 +15,7 @@ const (
 	AuthOK
 	HTTP
 	Device
+	FileOp
 )
 
 // Event est une ligne de log normalisée.
@@ -29,6 +30,8 @@ type Event struct {
 	Status                        int
 
 	MAC, Name string
+
+	Path, NewPath string // partage/chemin ; NewPath vide pour une suppression
 }
 
 type Severity int

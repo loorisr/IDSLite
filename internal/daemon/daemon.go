@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -48,6 +50,52 @@ type Daemon struct {
 	stats   map[string]*sourceStat
 	senders map[string]time.Time // machines qui envoient du syslog
 	silent  map[string]bool
+	health  map[string]error // composant -> problème, nil si tout va bien
+}
+
+// setHealth renvoie la fonction par laquelle un composant signale son état.
+func (d *Daemon) setHealth(name string) func(error) {
+	return func(err error) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.health[name] = err
+	}
+}
+
+func (d *Daemon) problems() (out []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, n := range sortedKeys(d.health) {
+		if err := d.health[n]; err != nil {
+			out = append(out, n+" : "+err.Error())
+		}
+	}
+	return
+}
+
+// heartbeat prévient un service externe tant que tout va bien. C'est lui qui
+// donne l'alerte si IDSLite ou la machine s'arrête.
+func (d *Daemon) heartbeat(ctx context.Context, c *http.Client) {
+	err := errors.New("en pause : " + strings.Join(d.problems(), ", "))
+	if len(d.problems()) == 0 {
+		var req *http.Request
+		if req, err = http.NewRequestWithContext(ctx, http.MethodGet, d.cfg.Heartbeat.URL, nil); err == nil {
+			var resp *http.Response
+			if resp, err = c.Do(req); err == nil {
+				resp.Body.Close()
+				if resp.StatusCode/100 != 2 {
+					err = errors.New(resp.Status)
+				}
+			}
+		}
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) { // l'adresse contient un jeton
+		err = ue.Err
+	}
+	if err != nil && ctx.Err() == nil {
+		slog.Error("signal de vie non envoyé", "err", err)
+	}
 }
 
 // Run démarre tout et rend la main à l'annulation de ctx.
@@ -63,7 +111,8 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	d := &Daemon{cfg: cfg, host: host, started: time.Now(), store: st, notifier: cfg.Notifier(),
-		stats: map[string]*sourceStat{}, senders: map[string]time.Time{}, silent: map[string]bool{}}
+		stats: map[string]*sourceStat{}, senders: map[string]time.Time{}, silent: map[string]bool{}, health: map[string]error{}}
+	d.notifier.Health = d.setHealth("notifications")
 	var logins []string
 	st.Load("logins", &logins)
 	d.engine = detect.New(cfg.DetectRules(), logins)
@@ -75,7 +124,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	// Ouvrir toutes les écoutes avant de démarrer : un port occupé doit être
 	// une erreur visible, pas une protection absente.
 	var wg sync.WaitGroup
-	run := func(fn func()) { wg.Add(1); go func() { defer wg.Done(); fn() }() }
+	run := wg.Go
 	if addr := cfg.Sources.Syslog.Listen; addr != "" {
 		conn, err := net.ListenPacket("udp", addr)
 		if err != nil {
@@ -88,21 +137,17 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	}
 	if cfg.Blocking.Enabled {
 		d.engine.Skip = d.bans.Blocked
-		l, err := net.Listen("tcp", cfg.Blocking.Listen)
+		l, err := listen(cfg.Blocking.Listen)
 		if err != nil {
 			return fmt.Errorf("blocage : %w", err)
 		}
 		run(func() { serve(ctx, l, d.bans.Handler()) })
 		if len(cfg.Blocking.Lists) > 0 {
-			run(func() { d.bans.Refresh(ctx, cfg.Blocking.Lists) })
+			run(func() { d.bans.Refresh(ctx, cfg.StateDir, cfg.Blocking.Lists, d.setHealth("listes publiques")) })
 		}
 	}
-	os.Remove(cfg.Socket) // reste d'un arrêt brutal
-	admin, err := net.Listen("unix", cfg.Socket)
+	admin, err := listenUnix(cfg.Socket, 0o600)
 	if err != nil {
-		return err
-	}
-	if err := os.Chmod(cfg.Socket, 0o600); err != nil {
 		return err
 	}
 	run(func() { serve(ctx, admin, d.admin()) })
@@ -116,6 +161,16 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	if cfg.Summary != nil {
 		run(func() { d.summaries(ctx, *cfg.Summary) })
 	}
+	if cfg.Heartbeat.URL != "" {
+		client := &http.Client{Timeout: 15 * time.Second}
+		run(func() {
+			select { // laisser les sources démarrer
+			case <-ctx.Done():
+			case <-time.After(10 * time.Second):
+				watch.Every(ctx, cfg.Heartbeat.Interval, func() { d.heartbeat(ctx, client) })
+			}
+		})
+	}
 	run(func() { watch.Every(ctx, 30*time.Second, d.persist) })
 
 	slog.Info("IDSLite démarré", "blocage", cfg.Blocking.Enabled, "règles", len(cfg.DetectRules()))
@@ -124,6 +179,27 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	d.persist()
 	d.store.Save("senders", d.senders)
 	return nil
+}
+
+// listen accepte une adresse TCP ou « unix:/chemin », pratique pour partager le
+// contrôle avec un conteneur Caddy sans passer par le réseau.
+func listen(addr string) (net.Listener, error) {
+	if p, ok := strings.CutPrefix(addr, "unix:"); ok {
+		return listenUnix(p, 0o666) // ne répond que oui ou non pour une adresse IP
+	}
+	return net.Listen("tcp", addr)
+}
+
+func listenUnix(path string, mode os.FileMode) (net.Listener, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	os.Remove(path) // reste d'un arrêt brutal
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	return l, os.Chmod(path, mode)
 }
 
 func serve(ctx context.Context, l net.Listener, h http.Handler) {
@@ -138,7 +214,7 @@ func (d *Daemon) startSources(ctx context.Context, run func(func())) {
 	if d.cfg.Sources.Journal {
 		d.register("journal")
 		run(func() {
-			source.Journal(ctx, parse.JournalTags, func(host, tag, msg string) {
+			source.Journal(ctx, d.cfg.HostRoot, parse.JournalTags, d.setHealth("journal"), func(tag, msg string) {
 				d.count("journal")
 				d.message(d.host, tag, msg)
 			})
@@ -147,7 +223,7 @@ func (d *Daemon) startSources(ctx context.Context, run func(func())) {
 	for _, f := range d.cfg.Sources.Files {
 		d.register(f.Path)
 		run(func() {
-			source.Tail(ctx, f.Path, time.Second, func(line []byte) {
+			source.Tail(ctx, d.cfg.HostRoot+f.Path, time.Second, d.setHealth(f.Path), func(line []byte) {
 				d.count(f.Path)
 				if f.Format == "caddy" {
 					if ev, ok := parse.Caddy(d.host, line); ok {
@@ -167,15 +243,19 @@ func (d *Daemon) startSources(ctx context.Context, run func(func())) {
 func (d *Daemon) startWatchers(ctx context.Context, run func(func())) {
 	w := &d.cfg.Watch
 	if w.Ports.Enabled {
-		p := &watch.Ports{Proc: "/proc", Ignore: w.Ports.Ignore, State: d.store, Raise: d.raise}
+		p := &watch.Ports{Proc: d.cfg.HostRoot + "/proc", Ignore: w.Ports.Ignore, State: d.store, Raise: d.raise}
 		run(func() { watch.Every(ctx, 20*time.Second, p.Scan) })
 	}
 	if w.Files.Enabled {
-		f := &watch.Files{Patterns: append(slices.Clone(watch.DefaultFiles), w.Files.Extra...), State: d.store, Raise: d.raise}
+		f := &watch.Files{Patterns: append(slices.Clone(watch.DefaultFiles), w.Files.Extra...), Root: d.cfg.HostRoot, State: d.store, Raise: d.raise}
 		run(func() { watch.Every(ctx, time.Minute, f.Scan) })
 	}
+	if c := d.cfg.LocalCanaries(); len(c) > 0 {
+		f := &watch.Files{Patterns: c, Root: d.cfg.HostRoot, State: d.store, Raise: d.raise, Canaries: true}
+		run(func() { watch.Every(ctx, 15*time.Second, f.Scan) })
+	}
 	if w.Docker.Enabled {
-		k := &watch.Docker{Socket: w.Docker.Socket, State: d.store, Raise: d.raise}
+		k := &watch.Docker{Socket: w.Docker.Socket, State: d.store, Raise: d.raise, Health: d.setHealth("docker")}
 		run(func() { k.Run(ctx) })
 	}
 	if w.Devices.Enabled {
@@ -183,11 +263,11 @@ func (d *Daemon) startWatchers(ctx context.Context, run func(func())) {
 		run(func() { watch.Every(ctx, 2*time.Minute, func() { d.devices.ScanARP("/proc/net/arp") }) })
 	}
 	if w.System.Enabled {
-		s := &watch.System{Disks: w.System.Disks, DiskMax: w.System.DiskMax, MemMax: w.System.MemoryMax, Raise: d.raise}
+		s := &watch.System{Disks: w.System.Disks, Root: d.cfg.HostRoot, DiskMax: w.System.DiskMax, MemMax: w.System.MemoryMax, Raise: d.raise}
 		run(func() { watch.Every(ctx, 5*time.Minute, s.Scan) })
 	}
 	if len(d.cfg.Firewall) > 0 {
-		f := &watch.Firewall{Checks: d.cfg.Firewall, Raise: d.raise}
+		f := &watch.Firewall{Checks: d.cfg.Firewall, Root: d.cfg.HostRoot, Raise: d.raise}
 		run(func() { watch.Every(ctx, 5*time.Minute, f.Scan) })
 	}
 }
@@ -339,6 +419,9 @@ func (d *Daemon) summary() string {
 		}
 		b.WriteByte('\n')
 	}
+	for _, p := range d.problems() {
+		fmt.Fprintf(&b, "⚠ %s\n", p)
+	}
 	b.WriteString("Sources :\n")
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -364,6 +447,13 @@ func sortedKeys[V any](m map[string]V) []string {
 // admin répond à la ligne de commande sur le socket Unix, réservé à root.
 func (d *Daemon) admin() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		if p := d.problems(); len(p) > 0 {
+			http.Error(w, strings.Join(p, "\n"), http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(w, "OK\n")
+	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(w, "Actif depuis le %s, blocage %s\n%s", d.started.Format("02/01/2006 15:04"),
 			map[bool]string{true: "activé", false: "désactivé"}[d.cfg.Blocking.Enabled], d.summary())
