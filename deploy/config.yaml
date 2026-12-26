@@ -1,0 +1,57 @@
+# Configuration d'IDSLite. À copier dans /etc/idslite/config.yaml (chmod 600).
+# Après une modification : idslite check-config && systemctl restart idslite
+
+sources:
+  # Logs de cette machine (SSH, sudo...).
+  journal: true
+
+  # Journal d'accès de Caddy, voir le README pour l'activer.
+  files:
+    - path: /var/log/caddy/access.log
+      format: caddy # ou syslog, pour un fichier écrit par rsyslog
+
+  # Logs envoyés par Proxmox, OMV et le routeur GL.iNet (UDP).
+  # allow_from : adresses de ces trois machines, à adapter.
+  syslog:
+    listen: ":5514"
+    allow_from: [192.168.8.1, 192.168.8.10, 192.168.8.11]
+    silence_after: 24h # alerte si l'une d'elles n'envoie plus rien
+
+# Adresses jamais bloquées. Le réseau local et Tailscale le sont déjà.
+# Y mettre l'adresse IP publique de la maison si elle est fixe.
+trusted: []
+
+# Blocage dans Caddy. À activer après une ou deux semaines d'observation.
+blocking:
+  enabled: false
+  listen: 127.0.0.1:9911
+  # Listes publiques d'adresses malveillantes, rechargées chaque jour.
+  lists: []
+  #  - https://www.spamhaus.org/drop/drop.txt
+
+watch:
+  ports: { enabled: true, ignore: [] }
+  files: { enabled: true, extra: [] } # extra : autres fichiers, motifs * acceptés
+  docker: { enabled: true, socket: /var/run/docker.sock }
+  devices: { enabled: true, learning: 72h }
+  system: { enabled: true, disks: [/], disk_max: 90, memory_max: 95 }
+  # Vérifie qu'une règle iptables est toujours là (expression régulière).
+  firewall: []
+  #  - { chain: INPUT, expect: "^-P INPUT DROP$" }
+
+notify:
+  min_severity: warning # info, warning ou critical
+  max_per_hour: 20 # sauf alertes critiques
+  quiet_hours: "23:00-07:00" # sauf alertes critiques
+  daily_summary: "08:00"
+
+  # Garder uniquement les canaux utilisés.
+  # ntfy: { server: https://ntfy.sh, topic: un-nom-long-et-secret, token: "" }
+  # telegram: { token: "123:ABC", chat_id: "456" }
+  # discord: { webhook: "https://discord.com/api/webhooks/..." }
+  # webhook: { url: "http://192.168.8.20:8123/api/webhook/ids" }
+
+# Réglage des règles, voir la liste dans le README.
+# rules:
+#   http-probing: { threshold: 30 }
+#   samba-bruteforce: { enabled: false }

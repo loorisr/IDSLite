@@ -1,0 +1,296 @@
+// Package config lit et valide la configuration YAML.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/loorisr/idslite/internal/detect"
+	"github.com/loorisr/idslite/internal/event"
+	"github.com/loorisr/idslite/internal/notify"
+	"github.com/loorisr/idslite/internal/watch"
+)
+
+type Config struct {
+	StateDir string `yaml:"state_dir"`
+	Socket   string `yaml:"socket"`
+
+	Sources struct {
+		Journal bool   `yaml:"journal"`
+		Files   []File `yaml:"files"`
+		Syslog  struct {
+			Listen       string        `yaml:"listen"`
+			AllowFrom    []Prefix      `yaml:"allow_from"`
+			SilenceAfter time.Duration `yaml:"silence_after"`
+		} `yaml:"syslog"`
+	} `yaml:"sources"`
+
+	Trusted  []Prefix        `yaml:"trusted"`
+	Rules    map[string]Rule `yaml:"rules"`
+	Blocking struct {
+		Enabled bool     `yaml:"enabled"`
+		Listen  string   `yaml:"listen"`
+		Lists   []string `yaml:"lists"`
+	} `yaml:"blocking"`
+
+	Watch struct {
+		Ports struct {
+			Enabled bool     `yaml:"enabled"`
+			Ignore  []uint16 `yaml:"ignore"`
+		} `yaml:"ports"`
+		Files struct {
+			Enabled bool     `yaml:"enabled"`
+			Extra   []string `yaml:"extra"`
+		} `yaml:"files"`
+		Docker struct {
+			Enabled bool   `yaml:"enabled"`
+			Socket  string `yaml:"socket"`
+		} `yaml:"docker"`
+		Devices struct {
+			Enabled  bool          `yaml:"enabled"`
+			Learning time.Duration `yaml:"learning"`
+		} `yaml:"devices"`
+		System struct {
+			Enabled   bool     `yaml:"enabled"`
+			Disks     []string `yaml:"disks"`
+			DiskMax   int      `yaml:"disk_max"`
+			MemoryMax int      `yaml:"memory_max"`
+		} `yaml:"system"`
+		Firewall []struct {
+			Table  string `yaml:"table"`
+			Chain  string `yaml:"chain"`
+			Expect string `yaml:"expect"`
+		} `yaml:"firewall"`
+	} `yaml:"watch"`
+
+	Notify struct {
+		MinSeverity  event.Severity `yaml:"min_severity"`
+		MaxPerHour   int            `yaml:"max_per_hour"`
+		QuietHours   string         `yaml:"quiet_hours"`
+		DailySummary string         `yaml:"daily_summary"`
+		Ntfy         struct {
+			Server string `yaml:"server"`
+			Topic  string `yaml:"topic"`
+			Token  string `yaml:"token"`
+		} `yaml:"ntfy"`
+		Telegram struct {
+			Token  string `yaml:"token"`
+			ChatID string `yaml:"chat_id"`
+		} `yaml:"telegram"`
+		Discord struct {
+			Webhook string `yaml:"webhook"`
+		} `yaml:"discord"`
+		Webhook struct {
+			URL string `yaml:"url"`
+		} `yaml:"webhook"`
+	} `yaml:"notify"`
+
+	// Valeurs dérivées, remplies par Load.
+	QuietStart, QuietEnd time.Duration         `yaml:"-"`
+	Summary              *time.Duration        `yaml:"-"`
+	Firewall             []watch.FirewallCheck `yaml:"-"`
+}
+
+type File struct {
+	Path   string `yaml:"path"`
+	Format string `yaml:"format"`
+}
+
+// Rule modifie une règle intégrée ; les champs absents gardent leur valeur.
+type Rule struct {
+	Enabled   *bool           `yaml:"enabled"`
+	Threshold *int            `yaml:"threshold"`
+	Window    *time.Duration  `yaml:"window"`
+	Ban       *time.Duration  `yaml:"ban"`
+	Severity  *event.Severity `yaml:"severity"`
+}
+
+// Prefix accepte une adresse seule ou un réseau CIDR.
+type Prefix struct{ netip.Prefix }
+
+func (p *Prefix) UnmarshalText(b []byte) error {
+	s := string(b)
+	if ip, err := netip.ParseAddr(s); err == nil {
+		p.Prefix = netip.PrefixFrom(ip, ip.BitLen())
+		return nil
+	}
+	v, err := netip.ParsePrefix(s)
+	if err != nil {
+		return fmt.Errorf("adresse ou réseau invalide : %q", s)
+	}
+	p.Prefix = v.Masked()
+	return nil
+}
+
+func Prefixes(ps []Prefix) []netip.Prefix {
+	out := make([]netip.Prefix, len(ps))
+	for i, p := range ps {
+		out[i] = p.Prefix
+	}
+	return out
+}
+
+func defaults() *Config {
+	c := &Config{StateDir: "/var/lib/idslite", Socket: "/run/idslite/idslite.sock"}
+	c.Sources.Syslog.SilenceAfter = 24 * time.Hour
+	c.Blocking.Listen = "127.0.0.1:9911"
+	c.Watch.Docker.Socket = "/var/run/docker.sock"
+	c.Watch.Devices.Learning = 72 * time.Hour
+	c.Watch.System.Disks = []string{"/"}
+	c.Watch.System.DiskMax, c.Watch.System.MemoryMax = 90, 95
+	c.Notify.MinSeverity = event.Warning
+	c.Notify.MaxPerHour = 20
+	return c
+}
+
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	c, err := Parse(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s : %w", path, err)
+	}
+	return c, nil
+}
+
+func Parse(b []byte) (*Config, error) {
+	c := defaults()
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true) // une faute de frappe ne doit pas désactiver une protection en silence
+	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return c, c.validate()
+}
+
+func (c *Config) validate() error {
+	var errs []error
+	fail := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+
+	for _, f := range c.Sources.Files {
+		if f.Path == "" || (f.Format != "caddy" && f.Format != "syslog") {
+			fail("sources.files : il faut un path et un format caddy ou syslog (%q, %q)", f.Path, f.Format)
+		}
+	}
+	if c.Sources.Syslog.Listen != "" && len(c.Sources.Syslog.AllowFrom) == 0 {
+		fail("sources.syslog.allow_from est obligatoire : syslog n'est pas authentifié")
+	}
+
+	names := []string{}
+	for _, r := range detect.DefaultRules() {
+		names = append(names, r.Name)
+	}
+	for n, r := range c.Rules {
+		if !slices.Contains(names, n) {
+			fail("règle inconnue %q (règles : %s)", n, strings.Join(names, ", "))
+		}
+		if r.Threshold != nil && *r.Threshold < 1 {
+			fail("rules.%s.threshold doit être au moins 1", n)
+		}
+		if r.Window != nil && *r.Window <= 0 {
+			fail("rules.%s.window doit être positif", n)
+		}
+	}
+
+	for _, p := range c.Watch.Files.Extra {
+		if !strings.HasPrefix(p, "/") {
+			fail("watch.files.extra : chemin absolu attendu (%q)", p)
+		}
+	}
+	for _, f := range c.Watch.Firewall {
+		re, err := regexp.Compile("(?m)" + f.Expect)
+		if err != nil || f.Chain == "" || f.Expect == "" {
+			fail("watch.firewall : chain et expect (expression régulière valide) sont obligatoires")
+			continue
+		}
+		if f.Table == "" {
+			f.Table = "filter"
+		}
+		c.Firewall = append(c.Firewall, watch.FirewallCheck{Table: f.Table, Chain: f.Chain, Expect: re})
+	}
+
+	if q := c.Notify.QuietHours; q != "" {
+		a, b, _ := strings.Cut(q, "-")
+		var err1, err2 error
+		c.QuietStart, err1 = clock(a)
+		c.QuietEnd, err2 = clock(b)
+		if err1 != nil || err2 != nil {
+			fail("notify.quiet_hours : format attendu \"23:00-07:00\" (%q)", q)
+		}
+	}
+	if s := c.Notify.DailySummary; s != "" {
+		d, err := clock(s)
+		if err != nil {
+			fail("notify.daily_summary : format attendu \"08:00\" (%q)", s)
+		}
+		c.Summary = &d
+	}
+	n := &c.Notify
+	if (n.Telegram.Token == "") != (n.Telegram.ChatID == "") {
+		fail("notify.telegram : token et chat_id vont ensemble")
+	}
+	if n.Ntfy.Topic == "" && (n.Ntfy.Server != "" || n.Ntfy.Token != "") {
+		fail("notify.ntfy : topic manquant")
+	}
+	return errors.Join(errs...)
+}
+
+func clock(s string) (time.Duration, error) {
+	t, err := time.Parse("15:04", strings.TrimSpace(s))
+	return time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute, err
+}
+
+// DetectRules renvoie les règles intégrées avec les réglages de l'utilisateur.
+func (c *Config) DetectRules() []detect.Rule {
+	rules := detect.DefaultRules()
+	for i := range rules {
+		r, o := &rules[i], c.Rules[rules[i].Name]
+		r.Enabled = o.Enabled == nil || *o.Enabled
+		if o.Threshold != nil {
+			r.Threshold = *o.Threshold
+		}
+		if o.Window != nil {
+			r.Window = *o.Window
+		}
+		if o.Ban != nil {
+			r.Ban = *o.Ban
+		}
+		if o.Severity != nil {
+			r.Severity, r.Local = *o.Severity, *o.Severity
+		}
+	}
+	return rules
+}
+
+// Notifier construit l'envoi des alertes.
+func (c *Config) Notifier() *notify.Notifier {
+	n := &notify.Notifier{Min: c.Notify.MinSeverity, MaxPerHour: c.Notify.MaxPerHour, QuietStart: c.QuietStart, QuietEnd: c.QuietEnd}
+	if t := c.Notify.Ntfy; t.Topic != "" {
+		if t.Server == "" {
+			t.Server = "https://ntfy.sh"
+		}
+		n.Targets = append(n.Targets, notify.Ntfy(t.Server, t.Topic, t.Token))
+	}
+	if t := c.Notify.Telegram; t.Token != "" {
+		n.Targets = append(n.Targets, notify.Telegram(t.Token, t.ChatID))
+	}
+	if u := c.Notify.Discord.Webhook; u != "" {
+		n.Targets = append(n.Targets, notify.Discord(u))
+	}
+	if u := c.Notify.Webhook.URL; u != "" {
+		n.Targets = append(n.Targets, notify.Webhook(u))
+	}
+	return n
+}

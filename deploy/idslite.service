@@ -1,0 +1,43 @@
+[Unit]
+Description=IDSLite, détection d'intrusion légère
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/idslite run
+Restart=always
+RestartSec=5
+StateDirectory=idslite
+StateDirectoryMode=0700
+RuntimeDirectory=idslite
+RuntimeDirectoryMode=0700
+
+# Plafond pour IDSLite et journalctl réunis.
+MemoryMax=100M
+
+# root est nécessaire pour lire /etc/shadow, le journal, le socket Docker et
+# les programmes derrière chaque port. Le reste du système est en lecture seule.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+# Remplacer la ligne ci-dessus par celle-ci pour utiliser watch.firewall :
+# CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

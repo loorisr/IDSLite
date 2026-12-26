@@ -1,0 +1,176 @@
+package detect
+
+import (
+	"fmt"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/loorisr/idslite/internal/event"
+)
+
+type clock struct{ t time.Time }
+
+func newEngine() (*Engine, *clock) {
+	rules := DefaultRules()
+	for i := range rules {
+		rules[i].Enabled = true
+	}
+	e, c := New(rules, nil), &clock{time.Unix(1e9, 0)}
+	e.now = func() time.Time { return c.t }
+	return e, c
+}
+
+func fail(ip string) event.Event {
+	return event.Event{Kind: event.AuthFail, Service: "ssh", Host: "vm", User: "root", IP: netip.MustParseAddr(ip)}
+}
+
+func get(ip, uri string, status int) event.Event {
+	return event.Event{Kind: event.HTTP, Service: "http", Host: "vm", Method: "GET", URI: uri, Status: status, IP: netip.MustParseAddr(ip)}
+}
+
+func names(as []event.Alert) (out []string) {
+	for _, a := range as {
+		out = append(out, a.Rule)
+	}
+	return
+}
+
+func TestBruteforce(t *testing.T) {
+	e, c := newEngine()
+	for i := range 5 {
+		if a := e.Process(fail("203.0.113.1")); a != nil {
+			t.Fatalf("alerte au bout de %d échecs", i+1)
+		}
+	}
+	a := e.Process(fail("203.0.113.1"))
+	if len(a) != 1 || a[0].Rule != "ssh-bruteforce" || a[0].Severity != event.Warning || a[0].Ban != 4*time.Hour {
+		t.Fatalf("%+v", a)
+	}
+	for range 50 {
+		if a := e.Process(fail("203.0.113.1")); a != nil {
+			t.Fatal("alerte répétée pendant l'attaque")
+		}
+	}
+	// Une connexion réussie juste après est critique.
+	ok := fail("203.0.113.1")
+	ok.Kind = event.AuthOK
+	if got := e.Process(ok); len(got) != 2 || got[0].Rule != LoginAfterBruteforce || got[0].Severity != event.Critical {
+		t.Fatalf("%v", names(got))
+	}
+	// L'attaque qui dure est rappelée au bout d'une heure.
+	c.t = c.t.Add(61 * time.Minute)
+	n := 0
+	for range 6 {
+		n += len(e.Process(fail("203.0.113.1")))
+	}
+	if n != 1 {
+		t.Errorf("%d alertes après une heure", n)
+	}
+}
+
+func TestSlowFailuresAreIgnored(t *testing.T) {
+	e, c := newEngine()
+	for range 100 {
+		if a := e.Process(fail("203.0.113.1")); a != nil {
+			t.Fatal("alerte alors que les échecs sont espacés")
+		}
+		c.t = c.t.Add(70 * time.Second)
+	}
+}
+
+func TestLocalAttackerIsCritical(t *testing.T) {
+	e, _ := newEngine()
+	var a []event.Alert
+	for range 6 {
+		a = append(a, e.Process(fail("192.168.8.20"))...)
+	}
+	if len(a) != 1 || a[0].Severity != event.Critical {
+		t.Errorf("%+v", a)
+	}
+}
+
+func TestIPv6AttackerRotatesAddress(t *testing.T) {
+	e, _ := newEngine()
+	n := 0
+	for i := range 6 {
+		n += len(e.Process(fail(fmt.Sprintf("2001:db8:1:2::%x", i+1))))
+	}
+	if n != 1 {
+		t.Errorf("%d alertes pour un même /64", n)
+	}
+}
+
+func TestNewLoginOnce(t *testing.T) {
+	e, _ := newEngine()
+	ok := fail("192.168.8.20")
+	ok.Kind = event.AuthOK
+	if a := e.Process(ok); len(a) != 1 || a[0].Severity != event.Info {
+		t.Fatalf("%+v", a)
+	}
+	if a := e.Process(ok); a != nil {
+		t.Fatalf("%+v", a)
+	}
+	known, changed := e.KnownLogins()
+	if !changed || len(known) != 1 {
+		t.Fatal(known, changed)
+	}
+	if a := New(DefaultRules(), known).Process(ok); a != nil {
+		t.Error("connexion oubliée après redémarrage")
+	}
+}
+
+func TestHTTP(t *testing.T) {
+	ip := "203.0.113.5"
+	tests := []struct {
+		name string
+		evs  []event.Event
+		want string
+	}{
+		{"même page 404 répétée", repeat(50, func(int) event.Event { return get(ip, "/absent", 404) }), "[]"},
+		{"images manquantes", repeat(50, func(i int) event.Event { return get(ip, fmt.Sprintf("/i/%d.PNG", i), 404) }), "[]"},
+		{"exploration", repeat(20, func(i int) event.Event { return get(ip, fmt.Sprintf("/p%d", i), 404) }), "[http-probing]"},
+		{"fichiers sensibles", []event.Event{get(ip, "/.env", 404), get(ip, "/.git/config", 404), get(ip, "/wp-login.php", 404)}, "[http-sensitive-files]"},
+		{"un seul fichier sensible", repeat(9, func(int) event.Event { return get(ip, "/.env", 404) }), "[]"},
+		{"401 WebDAV normal", repeat(50, func(int) event.Event { e := get(ip, "/dav", 401); e.Method = "PROPFIND"; return e }), "[]"},
+		{"connexion web", repeat(12, func(int) event.Event { e := get(ip, "/login", 401); e.Method = "POST"; return e }), "[http-bruteforce]"},
+		{"traversée encodée deux fois", []event.Event{get(ip, "/a?f=%252e%252e%252f%252e%252e%252fetc%252fhosts", 200)}, "[http-exploit]"},
+		{"log4shell dans l'agent", []event.Event{func() event.Event { e := get(ip, "/", 200); e.UserAgent = "${jndi:ldap://x}"; return e }()}, "[http-exploit]"},
+		{"injection SQL", []event.Event{get(ip, "/?id=1+UNION+ALL+SELECT+1", 200)}, "[http-exploit]"},
+		{"scanner", []event.Event{func() event.Event { e := get(ip, "/", 200); e.UserAgent = "Mozilla/5.0 zgrab/0.x"; return e }()}, "[http-scanner]"},
+		// Trafic légitime courant.
+		{"recherche en anglais", []event.Event{get(ip, "/search?q=credit+union+selection&x=how+to+select+a+union", 200)}, "[]"},
+		{"nextcloud", []event.Event{get(ip, "/remote.php/dav/files/loris/a..b/config.json.txt", 207), get(ip, "/ocs/v2.php/apps/x?format=json", 200), get(ip, "/index.php/apps/files/?dir=/&fileid=3", 200)}, "[]"},
+		{"let's encrypt", []event.Event{get(ip, "/.well-known/acme-challenge/x", 404), get(ip, "/.well-known/carddav", 301), get(ip, "/.well-known/caldav", 301)}, "[]"},
+		{"home assistant", []event.Event{get(ip, "/api/websocket", 101), get(ip, "/api/config/config_entries", 200), get(ip, "/static/translations/config/fr.json", 200)}, "[]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e, _ := newEngine()
+			var got []event.Alert
+			for _, ev := range tt.evs {
+				got = append(got, e.Process(ev)...)
+			}
+			if fmt.Sprint(names(got)) != tt.want {
+				t.Errorf("%+v, attendu %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func repeat(n int, fn func(int) event.Event) (out []event.Event) {
+	for i := range n {
+		out = append(out, fn(i))
+	}
+	return
+}
+
+func TestTrackingIsBounded(t *testing.T) {
+	e, _ := newEngine()
+	for i := range 3 * maxKeys {
+		e.Process(fail(netip.AddrFrom4([4]byte{11, byte(i >> 16), byte(i >> 8), byte(i)}).String()))
+	}
+	if len(e.tracks) > maxKeys {
+		t.Errorf("%d entrées", len(e.tracks))
+	}
+}
