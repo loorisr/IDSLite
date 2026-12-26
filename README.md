@@ -1,79 +1,104 @@
 # IDSLite
 
-Détection d'intrusion légère pour homelab : un seul binaire Go, environ 20 Mo de
-RAM. IDSLite reprend l'essentiel de CrowdSec (lecture des logs, règles, blocage
-dans Caddy) et de PiGuard (surveillance de l'hôte), sans reprendre leur code.
+Lightweight intrusion detection for homelabs: a single Go binary using about
+20 MB of RAM. IDSLite covers the essentials of CrowdSec (log analysis, rules,
+blocking in Caddy) and PiGuard (host monitoring), without reusing their code.
 
 ```
 Proxmox ─┐
 OMV ─────┼─ syslog ─┐
 GL.iNet ─┘          ▼
-              VM Debian : IDSLite ──► Pushover, ntfy, Telegram, Discord
+              Debian VM: IDSLite ──► Pushover, ntfy, Telegram, Discord
               Caddy, SSH, Docker ┘        │
                     ▲                     │
-                    └── blocage (option) ─┘
+                    └── blocking (opt-in) ┘
 ```
 
-## Ce qui est détecté
+Alert text and command output are currently in French.
 
-| Règle | Déclenchement par défaut | Internet | Réseau local | Blocage |
+- [What it detects](#what-it-detects)
+- [Installation](#installation)
+- [Monitoring other machines](#monitoring-other-machines)
+- [Ransomware](#ransomware)
+- [Blocking](#blocking)
+- [Health](#health)
+- [Commands](#commands)
+- [Limitations](#limitations)
+
+## What it detects
+
+| Rule | Default trigger | From the Internet | From the LAN | Ban |
 |---|---|---|---|---|
-| `ssh-bruteforce` | 6 échecs en 5 min (OpenSSH, Dropbear) | warning | critical | 4 h |
-| `proxmox-bruteforce` | 5 échecs en 5 min | warning | critical | 4 h |
-| `samba-bruteforce` | 10 échecs en 5 min | warning | critical | 4 h |
-| `http-bruteforce` | 10 POST refusés (401, 403) en 5 min | warning | warning | 4 h |
-| `http-probing` | 15 pages inexistantes différentes en 1 min | info | warning | 4 h |
-| `http-sensitive-files` | 3 fichiers comme `/.env` ou `/.git` en 5 min | info | warning | 4 h |
-| `http-exploit` | 1 requête (Log4Shell, `../../`, injection SQL...) | info | critical | 24 h |
-| `http-scanner` | 1 requête d'un outil comme sqlmap ou nikto | info | warning | 24 h |
-| `sudo-failure` | 1 échec | warning | warning | |
-| `login-after-bruteforce` | connexion réussie dans l'heure qui suit une force brute | critical | critical | |
-| `new-login-ip` | connexion depuis une adresse jamais vue | warning | info | |
+| `ssh-bruteforce` | 6 failures in 5 min (OpenSSH, Dropbear) | warning | critical | 4 h |
+| `proxmox-bruteforce` | 5 failures in 5 min | warning | critical | 4 h |
+| `samba-bruteforce` | 10 failures in 5 min | warning | critical | 4 h |
+| `http-bruteforce` | 10 rejected POSTs (401, 403) in 5 min | warning | warning | 4 h |
+| `http-probing` | 15 different failing pages (400, 403, 404) in 1 min | info | warning | 4 h |
+| `http-sensitive-files` | 3 files such as `/.env` or `/.git` in 5 min | info | warning | 4 h |
+| `http-exploit` | 1 request (Log4Shell, `../../`, SQL injection...) | info | critical | 24 h |
+| `http-scanner` | 1 request from a tool such as sqlmap or nikto | info | warning | 24 h |
+| `sudo-failure` | 1 failure | warning | warning | |
+| `login-after-bruteforce` | successful login within an hour of a brute force | critical | critical | |
+| `new-login-ip` | login from an address never seen before | warning | info | |
+| `ransomware-canary` | a canary file is renamed or deleted | critical | critical | |
+| `ransomware-rename` | 10 files change extension in 1 min | critical | critical | |
+| `samba-mass-delete` | 100 files deleted in 1 min | warning | warning | |
 
-Une attaque venant du réseau local est plus grave : elle indique sans doute une
-machine compromise. Les scans venant d'Internet sont permanents : ils sont
-enregistrés et comptés dans le résumé quotidien, mais pas notifiés.
+An attack coming from the LAN is more serious, because it probably means that a
+machine is compromised. Scans from the Internet never stop: they are recorded and
+counted in the daily summary, but not notified.
 
-Sur la machine où il tourne, IDSLite signale aussi :
+Bans only apply once [blocking](#blocking) is enabled. Every rule can be tuned or
+disabled under `rules` in the configuration.
 
-- un nouveau port TCP en écoute, avec le programme qui l'ouvre ;
-- un fichier système ajouté, modifié ou supprimé (comptes, SSH, sudo, cron, systemd...) ;
-- un nouveau conteneur, en critique s'il a accès à l'hôte (privilégié, socket Docker, `/etc`...) ;
-- un appareil inconnu sur le réseau ;
-- un disque ou une mémoire presque pleins, une règle de pare-feu disparue ;
-- une machine qui n'envoie plus ses logs.
+On the machine it runs on, IDSLite also reports:
 
-Au premier lancement, l'état existant est appris sans alerte : installer IDSLite
-sur une machine saine. Les appareils du réseau sont appris pendant 3 jours.
+- a new listening TCP port, with the program that opened it;
+- a system file added, changed or removed (accounts, SSH, sudo, cron, systemd...);
+- a new container, as critical if it can reach the host (privileged, Docker
+  socket, `/etc`...);
+- an unknown device on the network;
+- a nearly full disk or memory, or a missing firewall rule;
+- a machine that stopped sending its logs.
 
-## Installation sur la VM Debian
+The existing state is learned silently on first start, so install IDSLite on a
+clean machine. Network devices are learned for 3 days.
+
+## Installation
+
+On the Debian VM:
 
 ```sh
 git clone https://github.com/loorisr/IDSLite.git && cd IDSLite
 cp deploy/config.yaml config.yaml && chmod 600 config.yaml
-nano config.yaml                                  # adresses et canal de notification
-docker compose up -d --build
+nano config.yaml                                  # addresses and notification channel
+docker compose up -d
 docker exec idslite /idslite test-notify
 docker exec idslite /idslite status
 ```
 
-`--build` compile l'image sur place. La CI publie aussi
-`ghcr.io/loorisr/idslite` (amd64 et arm64) à chaque mise à jour de `main`. Tant
-que le dépôt est privé, l'image l'est aussi : faire d'abord `docker login ghcr.io`.
+The image `ghcr.io/loorisr/idslite` (amd64 and arm64) is published on every push
+to `main`. While the repository is private, so is the image: either run
+`docker login ghcr.io` first with a token that has the `read:packages` scope, or
+build it locally with `docker compose up -d --build`.
 
-Le conteneur voit l'hôte en lecture seule, avec trois capacités et 100 Mo de RAM
-au plus. Il a quand même accès au socket Docker, qui donne les droits root sur la
-machine : ne pas modifier l'image sans savoir ce qu'on y met.
+To update: `git pull && docker compose pull && docker compose up -d`.
+
+The container sees the host read-only, with three capabilities and at most 100 MB
+of RAM. It still has access to the Docker socket, which is equivalent to root on
+the host.
 
 <details>
-<summary>Sans Docker, avec systemd</summary>
+<summary>Without Docker, using systemd</summary>
 
 ```sh
-docker cp idslite:/idslite .     # ou : CGO_ENABLED=0 go build ./cmd/idslite
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' ./cmd/idslite
+# or extract it from the image: docker cp idslite:/idslite .
 sudo install -m 755 idslite /usr/local/bin/idslite
 sudo install -d -m 700 /etc/idslite
 sudo install -m 600 deploy/config.yaml /etc/idslite/config.yaml
 sudo install -m 644 deploy/idslite.service /etc/systemd/system/
+sudo systemctl daemon-reload
 sudo systemctl enable --now idslite
 ```
 
@@ -81,8 +106,8 @@ sudo systemctl enable --now idslite
 
 ### Caddy
 
-Le journal d'accès n'est pas activé par défaut. Dans chaque site du Caddyfile
-(Caddy 2.7 ou plus récent) :
+Access logs are off by default. In each site of the Caddyfile (Caddy 2.7 or
+later):
 
 ```
 log {
@@ -90,89 +115,97 @@ log {
 }
 ```
 
-Si Caddy est dans Docker, monter ce dossier depuis l'hôte :
-`/var/log/caddy:/var/log/caddy`. Vérifier ensuite que `client_ip` contient bien
-l'adresse des visiteurs, et pas celle d'un réseau Docker (`172.x`) : sinon toutes
-les attaques sembleront venir du réseau local.
+If Caddy runs in Docker, mount that folder from the host:
+`/var/log/caddy:/var/log/caddy`. Then check that `client_ip` holds the visitors'
+real addresses and not a Docker network address (`172.x`). Otherwise every attack
+will look as if it came from the LAN.
 
-## Les autres machines : pas d'agent
+## Monitoring other machines
 
-Proxmox, OMV et le routeur envoient leurs logs par syslog, une fonction qu'ils ont
-déjà. IDSLite les analyse sur la VM Debian. Mettre leurs trois adresses dans
-`sources.syslog.allow_from`.
+### Proxmox, OMV and the router: no agent
 
-**Proxmox et OMV**, en root sur chacun :
+They already know how to send their logs over syslog, and IDSLite analyses them on
+the Debian VM. List their addresses in `sources.syslog.allow_from`.
+
+**Proxmox and OMV**, as root on each:
 
 ```sh
 apt install rsyslog
-echo '*.info @ADRESSE_VM_DEBIAN:5514' > /etc/rsyslog.d/10-idslite.conf
+echo '*.info @DEBIAN_VM_ADDRESS:5514' > /etc/rsyslog.d/10-idslite.conf
 systemctl restart rsyslog
 ```
 
-**OMV**, pour voir les connexions Samba, dans les options supplémentaires du
-service SMB/CIFS :
+**OMV**, to see Samba logins, in the extra options of the SMB/CIFS service:
 
 ```
 logging = syslog@3
 log level = 1 auth_audit:3
 ```
 
-**GL.iNet**, dans LuCI (réglages avancés), *System > System > Logging* : *External
-system log server* = adresse de la VM Debian, port 5514, UDP.
+**GL.iNet**, in LuCI (advanced settings), *System > System > Logging*: set
+*External system log server* to the address of the Debian VM, port 5514, UDP.
 
-| | Par syslog |
+| Machine | Detected over syslog |
 |---|---|
-| Proxmox | force brute sur l'interface web et SSH, sudo |
-| OMV | force brute Samba et SSH, ransomware, suppression massive |
-| GL.iNet | force brute SSH, tous les appareils qui rejoignent le réseau (DHCP) |
+| Proxmox | brute force on the web interface and SSH, sudo failures |
+| OMV | brute force on Samba and SSH, ransomware, mass deletion |
+| GL.iNet | brute force on SSH, every device that joins the network (DHCP) |
 
-Les ports, fichiers système et conteneurs ne sont surveillés que là où IDSLite
-tourne. Pour les avoir aussi sur Proxmox ou OMV, y installer une deuxième instance
-avec systemd : elle enverra ses propres notifications.
+### Raspberry Pi and other Linux hosts: a second instance
+
+Ports, system files and containers are only monitored where IDSLite runs. To cover
+them on a Raspberry Pi 4, or on Proxmox and OMV themselves, install another
+instance there. It sends its own notifications, with its host name in the title.
+
+Follow the [installation](#installation) steps with the smaller configuration:
+
+```sh
+cp deploy/config-host.yaml config.yaml && chmod 600 config.yaml
+```
+
+- The published image needs a 64-bit system: `dpkg --print-architecture` must print
+  `arm64` or `amd64`. On 32-bit Raspberry Pi OS (`armhf`), build it locally.
+- Raspberry Pi OS often disables memory limits, in which case Docker ignores the
+  100 MB cap. To enable them, append `cgroup_enable=memory cgroup_memory=1` to the
+  line in `/boot/firmware/cmdline.txt` and reboot.
+- Do not also send that machine's logs over syslog: SSH alerts would arrive twice.
 
 ## Ransomware
 
-Les fichiers du NAS sont en général chiffrés depuis un PC infecté, à travers
-Samba. OMV sait journaliser ces opérations :
+Files on a NAS are usually encrypted from an infected PC, through Samba. OMV can
+log these operations:
 
-1. Dans OMV, modifier chaque partage SMB/CIFS et activer l'**audit** des
-   opérations sur les fichiers. Les logs partent par syslog, comme les autres.
-2. Déposer un **fichier piège** dans chaque partage, par exemple
-   `!ne-pas-toucher.docx`, et mettre son nom dans `watch.canaries`. Le `!` le
-   place en tête de liste, là où un ransomware commence souvent.
+1. In OMV, edit each SMB/CIFS share and enable the **audit** of file operations.
+   These logs go out over syslog like the others.
+2. Put a **canary file** in each share, for example `!do-not-touch.docx`, and add
+   its name to `watch.canaries`. The `!` sorts it first, where ransomware often
+   starts.
 
-| Règle | Déclenchement | Sévérité |
-|---|---|---|
-| `ransomware-canary` | un fichier piège renommé ou supprimé | critical |
-| `ransomware-rename` | 10 fichiers changent d'extension en 1 min | critical |
-| `samba-mass-delete` | 100 fichiers supprimés en 1 min | warning |
+The alert gives the address of the PC and the user. **IDSLite warns you but does
+not stop the attack**: disconnect the PC from the network. Ransomware that encrypts
+files without renaming them is not visible in the Samba audit.
 
-L'alerte donne l'adresse du PC et l'utilisateur. **IDSLite prévient mais n'arrête
-pas l'attaque** : couper le réseau du PC. Un ransomware qui chiffre sans renommer
-échappe à l'audit Samba.
+A full path in `watch.canaries`, such as `/srv/docker/!canary.docx`, is watched on
+the local machine every 15 seconds, including its content.
 
-Un chemin complet dans `watch.canaries`, comme `/srv/docker/!piege.docx`, est
-surveillé sur la VM Debian elle-même toutes les 15 secondes, contenu compris.
+The real protection is still a backup that the NAS cannot erase: snapshots or an
+offline copy.
 
-La vraie protection reste une sauvegarde que le NAS ne peut pas effacer :
-snapshots, ou copie hors ligne.
-
-## Blocage
+## Blocking
 
 ```
-visiteur ──► Caddy ──(adresse IP)──► IDSLite : bloquée ?
-               │ ◄── 200 non, 403 oui ──┘
-               ▼
-           application
+visitor ──► Caddy ──(IP address)──► IDSLite: blocked?
+              │ ◄── 200 no, 403 yes ──┘
+              ▼
+          application
 ```
 
-Avant de transmettre chaque requête, Caddy demande à IDSLite si l'adresse du
-visiteur est bloquée. Elle l'est si une règle l'a bannie (4 ou 24 h) ou si elle
-figure dans une liste publique. Le visiteur bloqué reçoit une erreur 403 et
-l'application n'est jamais contactée.
+Before forwarding a request, Caddy asks IDSLite whether the visitor's address is
+blocked. It is if a rule banned it (4 or 24 h) or if it is on a public list. A
+blocked visitor gets a 403 error and the application is never contacted.
 
-Désactivé par défaut. Observer une ou deux semaines, puis mettre
-`blocking.enabled: true` et ajouter dans chaque site du Caddyfile :
+Blocking is off by default. Observe for a week or two, then set
+`blocking.enabled: true` and add this to each site of the Caddyfile:
 
 ```
 forward_auth unix//run/idslite-check/check.sock {
@@ -181,7 +214,7 @@ forward_auth unix//run/idslite-check/check.sock {
 }
 ```
 
-Si Caddy est dans Docker, partager le volume dans son `compose.yaml` :
+If Caddy runs in Docker, share the volume in its `compose.yaml`:
 
 ```yaml
 services:
@@ -193,68 +226,79 @@ volumes:
     external: true
 ```
 
-- **Caddy dépend alors d'IDSLite** : si IDSLite est arrêté, les sites répondent
-  une erreur 502.
-- Seul le trafic qui passe par Caddy est bloqué, pas SSH ni les autres ports.
-- Le réseau local, Tailscale et les adresses de `trusted` ne sont jamais bloqués.
+If Caddy runs directly on the host while IDSLite is in Docker, set
+`blocking.listen: 127.0.0.1:9911` and use that address in `forward_auth`.
 
-### Listes d'adresses
+- **Caddy then depends on IDSLite**: if IDSLite is down, your sites return a 502
+  error.
+- Only traffic that goes through Caddy is blocked, not SSH or other ports.
+- The LAN, Tailscale and the addresses in `trusted` are never blocked.
 
-La configuration d'exemple en utilise quatre, environ 31 000 plages :
+### Address lists
 
-| Liste | Contenu |
+The example configuration uses four lists, about 31,000 ranges:
+
+| List | Content |
 |---|---|
-| FireHOL level 1 | réseaux criminels ou non attribués, inclut Spamhaus DROP |
-| FireHOL level 2 | attaques des dernières 48 h, inclut blocklist.de et GreenSnow |
-| IPsum niveau 3 | adresses présentes dans au moins 3 listes |
-| Spamhaus DROPv6 | réseaux criminels en IPv6 |
+| FireHOL level 1 | criminal or unassigned networks, includes Spamhaus DROP |
+| FireHOL level 2 | attacks from the last 48 h, includes blocklist.de and GreenSnow |
+| IPsum level 3 | addresses found on at least 3 lists |
+| Spamhaus DROPv6 | criminal IPv6 networks |
 
-**CrowdSec avec un compte gratuit** : la liste communautaire complète est réservée
-au moteur CrowdSec. Mais le compte donne accès à 3 autres listes par une adresse
-web. Dans la console : *Blocklist > Integrations > Raw IP List*, s'abonner aux
-listes, puis ajouter à `blocking.lists` :
+**CrowdSec with a free account**: the full community blocklist is reserved for the
+CrowdSec engine, but the account gives access to 3 other lists through a URL. In
+their console, open *Blocklist > Integrations > Raw IP List*, subscribe to the
+lists, then add this to `blocking.lists`:
 
 ```yaml
-- https://UTILISATEUR:MOTDEPASSE@admin.api.crowdsec.net/v1/integrations/ID/content
+- https://USER:PASSWORD@admin.api.crowdsec.net/v1/integrations/ID/content
 ```
 
-Le téléchargement est limité à une fois par 24 h, ce qu'IDSLite respecte.
+Downloads are limited to one per 24 h, which IDSLite respects.
 
-## État de santé
+## Health
 
-- `docker ps` affiche `healthy` ou `unhealthy`. `docker exec idslite /idslite health`
-  donne la raison : log absent, Docker ou journald injoignable, notification refusée...
-- `heartbeat.url` appelle un service externe (healthchecks.io, Uptime Kuma) tant
-  que tout va bien. Lui seul peut prévenir si la VM entière s'arrête : il ne doit
-  donc pas tourner sur la même machine.
+- `docker ps` shows `healthy` or `unhealthy`. `docker exec idslite /idslite health`
+  gives the reason: missing log file, Docker or journald unreachable, notification
+  rejected...
+- `heartbeat.url` calls an external service (healthchecks.io, Uptime Kuma) as long
+  as everything works. Only that service can warn you if the whole VM stops, so it
+  must run on another machine. A Raspberry Pi is a good place for it.
 
-## Commandes
+## Commands
 
-Précédées de `docker exec idslite /` :
+With Docker, prefix them with `docker exec`, for example
+`docker exec idslite /idslite status`.
 
-```
-idslite status            état, sources et compteurs
-idslite health            tout fonctionne-t-il ?
-idslite alerts [n]        dernières alertes
-idslite bans              adresses bloquées
-idslite ban IP [durée]    bloquer
-idslite unban IP          débloquer
-```
+| Command | Purpose |
+|---|---|
+| `idslite status` | state, sources and counters |
+| `idslite health` | exits with 0 if everything works |
+| `idslite alerts [n]` | latest alerts (20 by default) |
+| `idslite bans` | blocked addresses |
+| `idslite ban IP [duration]` | block an address (24 h by default) |
+| `idslite unban IP` | unblock an address |
+| `idslite check-config` | validate the configuration |
+| `idslite test-notify` | send a test notification |
 
-## Limites
+## Limitations
 
-- **Pas d'analyse du trafic réseau** : seuls les logs et l'état de la machine sont lus.
-- **Un shell ouvert dans un conteneur n'est pas vu.**
-- **IDSLite tourne sur la machine qu'il protège** : un intrus root peut l'arrêter,
-  mais pas effacer les notifications déjà envoyées. `heartbeat` signale l'arrêt.
-- **syslog n'est pas chiffré ni authentifié** : une machine du réseau local peut
-  imiter une adresse autorisée. Ne pas exposer le port 5514 sur Internet.
-- **Non repris de CrowdSec** : la liste communautaire complète, voir plus haut.
-- **Non repris de PiGuard** : mises à jour automatiques, sauvegardes, commandes
-  Telegram, température, connectivité et lecture de ClamAV ou rkhunter.
+- **No network traffic analysis**: only logs and the state of the machine are read.
+- **A shell opened inside a container is not seen.**
+- **IDSLite runs on the machine it protects**: an intruder with root access can stop
+  it, but cannot take back notifications already sent. `heartbeat` reveals that it
+  stopped.
+- **Syslog is neither encrypted nor authenticated**: a machine on the LAN can spoof
+  an allowed address. Do not expose port 5514 to the Internet.
+- **Not covered from CrowdSec**: the full community blocklist, see above.
+- **Not covered from PiGuard**: automatic updates, backups, Telegram commands,
+  temperature, connectivity checks, and reading ClamAV or rkhunter logs.
 
-## Développement
+## Development
 
 ```sh
 go vet ./... && go test -race ./...
 ```
+
+CI runs these tests on every branch and publishes the image from `main` and `v*`
+tags.

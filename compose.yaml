@@ -9,24 +9,24 @@ services:
     volumes:
       - ./config.yaml:/etc/idslite/config.yaml:ro
       - data:/var/lib/idslite
-      - check:/run/idslite-check # partagé avec Caddy pour le blocage
+      - check:/run/idslite-check # shared with Caddy for blocking
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - /:/host:ro,rslave # logs, fichiers système et programmes de l'hôte
+      - /:/host:ro,rslave # logs, system files and programs of the host
 
-    # Réseau de l'hôte : voir ses ports et l'adresse réelle des machines qui
-    # envoient du syslog.
+    # Host network: see its ports and the real address of the machines that send
+    # syslog.
     network_mode: host
 
-    # Le conteneur ne peut rien écrire sur l'hôte. Capacités restantes : lire
-    # tous les fichiers, relier un port à son programme, lancer le journalctl
-    # de l'hôte. Ajouter NET_ADMIN et NET_RAW pour watch.firewall.
+    # The container cannot write to the host's files. Remaining capabilities: read
+    # every file, match a port to its program, run the host's journalctl.
+    # Add NET_ADMIN and NET_RAW for watch.firewall.
     read_only: true
     tmpfs: [/run/idslite]
     cap_drop: [ALL]
     cap_add: [DAC_READ_SEARCH, SYS_PTRACE, SYS_CHROOT]
     security_opt:
       - no-new-privileges:true
-      - apparmor:unconfined # le profil par défaut interdit de lire /proc/<pid>/fd
+      - apparmor:unconfined # the default profile forbids reading /proc/<pid>/fd
     mem_limit: 100m
 
 volumes:

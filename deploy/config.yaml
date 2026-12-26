@@ -1,72 +1,73 @@
-# Configuration d'IDSLite. À copier dans config.yaml, à côté de compose.yaml.
-# Tous les chemins sont ceux de l'hôte, même avec Docker.
-# Après une modification : docker compose restart
+# IDSLite configuration. Copy it to config.yaml, next to compose.yaml.
+# All paths are those of the host, even with Docker.
+# After a change: docker compose restart
 
 sources:
-  # Logs de cette machine (SSH, sudo...).
+  # Logs of this machine (SSH, sudo...).
   journal: true
 
-  # Journal d'accès de Caddy, voir le README pour l'activer.
+  # Caddy access log, see the README to enable it.
   files:
     - path: /var/log/caddy/access.log
-      format: caddy # ou syslog, pour un fichier écrit par rsyslog
+      format: caddy # or syslog, for a file written by rsyslog
 
-  # Logs envoyés par Proxmox, OMV et le routeur GL.iNet (UDP).
-  # allow_from : adresses de ces trois machines, à adapter.
+  # Logs sent by Proxmox, OMV and the GL.iNet router (UDP).
+  # allow_from: addresses of these three machines, to be adapted.
   syslog:
     listen: ":5514"
     allow_from: [192.168.8.1, 192.168.8.10, 192.168.8.11]
-    silence_after: 24h # alerte si l'une d'elles n'envoie plus rien
+    silence_after: 24h # alert if one of them stops sending logs
 
-# Adresses jamais bloquées. Le réseau local et Tailscale le sont déjà.
-# Y mettre l'adresse IP publique de la maison si elle est fixe.
+# Addresses that are never blocked. The LAN and Tailscale already are.
+# Add your home's public IP address if it is static.
 trusted: []
 
-# Blocage dans Caddy. À activer après une ou deux semaines d'observation.
+# Blocking in Caddy. Enable it after observing for a week or two.
 blocking:
   enabled: false
-  listen: unix:/run/idslite-check/check.sock # ou 127.0.0.1:9911 si Caddy n'est pas dans Docker
-  # Listes publiques d'adresses malveillantes, téléchargées une fois par jour.
+  listen: unix:/run/idslite-check/check.sock # or 127.0.0.1:9911 if Caddy is not in Docker
+  # Public lists of malicious addresses, downloaded once a day.
   lists:
-    - https://iplists.firehol.org/files/firehol_level1.netset # réseaux criminels, dont Spamhaus DROP
-    - https://iplists.firehol.org/files/firehol_level2.netset # attaques des 48 dernières heures
-    - https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt # vues par 3 listes ou plus
-    - https://www.spamhaus.org/drop/dropv6.txt # équivalent IPv6
-    # Compte CrowdSec gratuit, voir le README :
-    # - https://UTILISATEUR:MOTDEPASSE@admin.api.crowdsec.net/v1/integrations/ID/content
+    - https://iplists.firehol.org/files/firehol_level1.netset # criminal networks, includes Spamhaus DROP
+    - https://iplists.firehol.org/files/firehol_level2.netset # attacks from the last 48 hours
+    - https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt # seen on 3 lists or more
+    - https://www.spamhaus.org/drop/dropv6.txt # IPv6 counterpart
+    # Free CrowdSec account, see the README:
+    # - https://USER:PASSWORD@admin.api.crowdsec.net/v1/integrations/ID/content
 
 watch:
-  ports: { enabled: true, ignore: [] }
-  files: { enabled: true, extra: [] } # extra : autres fichiers, motifs * acceptés
-  # Fichiers pièges contre les ransomwares, voir le README. Un nom seul est
-  # cherché dans l'audit Samba d'OMV, un chemin complet est aussi surveillé ici.
+  ports: { enabled: true, ignore: [] } # ignore: port numbers
+  files: { enabled: true, extra: [] } # extra: other files, * patterns allowed
+  # Canary files against ransomware, see the README. A bare name is looked up in
+  # OMV's Samba audit; a full path is also watched on this machine.
   canaries: []
-  #  - "!ne-pas-toucher.docx"
+  #  - "!do-not-touch.docx"
   docker: { enabled: true, socket: /var/run/docker.sock }
   devices: { enabled: true, learning: 72h }
   system: { enabled: true, disks: [/], disk_max: 90, memory_max: 95 }
-  # Vérifie qu'une règle iptables est toujours là (expression régulière).
+  # Checks that an iptables rule is still there (regular expression). With Docker,
+  # add NET_ADMIN and NET_RAW to cap_add in compose.yaml.
   firewall: []
   #  - { chain: INPUT, expect: "^-P INPUT DROP$" }
 
 notify:
-  min_severity: warning # info, warning ou critical
-  max_per_hour: 20 # sauf alertes critiques
-  quiet_hours: "23:00-07:00" # sauf alertes critiques
+  min_severity: warning # info, warning or critical
+  max_per_hour: 20 # except critical alerts
+  quiet_hours: "23:00-07:00" # except critical alerts
   daily_summary: "08:00"
 
-  # Garder uniquement les canaux utilisés.
-  # pushover: { token: "jeton de l'application", user: "clé utilisateur" }
-  # ntfy: { server: https://ntfy.sh, topic: un-nom-long-et-secret, token: "" }
+  # Keep only the channels you use.
+  # pushover: { token: "application token", user: "user key" }
+  # ntfy: { server: https://ntfy.sh, topic: a-long-secret-name, token: "" }
   # telegram: { token: "123:ABC", chat_id: "456" }
   # discord: { webhook: "https://discord.com/api/webhooks/..." }
   # webhook: { url: "http://192.168.8.20:8123/api/webhook/ids" }
 
-# Adresse appelée tant que tout va bien (healthchecks.io, Uptime Kuma...). Le
-# service externe prévient quand les appels s'arrêtent.
+# Address called as long as everything works (healthchecks.io, Uptime Kuma...).
+# The external service warns you when the calls stop.
 # heartbeat: { url: "https://hc-ping.com/xxxx", interval: 5m }
 
-# Réglage des règles, voir la liste dans le README.
+# Rule tuning, see the list in the README.
 # rules:
 #   http-probing: { threshold: 30 }
 #   samba-bruteforce: { enabled: false }

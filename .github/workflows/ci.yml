@@ -27,7 +27,7 @@ jobs:
       contents: read
       packages: write
     env:
-      # Les autres branches construisent l'image sans la publier.
+      # Other branches build the image without publishing it.
       PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v7

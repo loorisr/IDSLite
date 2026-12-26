@@ -10,8 +10,10 @@ import (
 )
 
 func TestExampleIsValid(t *testing.T) {
-	if _, err := Load("../../deploy/config.yaml"); err != nil {
-		t.Fatal(err)
+	for _, f := range []string{"config.yaml", "config-host.yaml"} {
+		if _, err := Load("../../deploy/" + f); err != nil {
+			t.Error(err)
+		}
 	}
 }
 

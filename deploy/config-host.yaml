@@ -1,0 +1,19 @@
+# Smaller configuration for an additional machine (Raspberry Pi, Proxmox, OMV...).
+# Copy it to config.yaml. See config.yaml in this folder for every option.
+
+sources:
+  journal: true
+
+watch:
+  ports: { enabled: true }
+  files: { enabled: true }
+  docker: { enabled: true } # false if this machine does not run Docker
+  system: { enabled: true, disks: [/], disk_max: 90, memory_max: 95 }
+  # devices is left out: the main instance already reports new devices.
+
+notify:
+  quiet_hours: "23:00-07:00"
+  daily_summary: "08:00"
+  # pushover: { token: "application token", user: "user key" }
+
+# heartbeat: { url: "https://hc-ping.com/yyyy", interval: 5m }
