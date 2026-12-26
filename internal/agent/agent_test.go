@@ -100,7 +100,7 @@ func newClient(to string, k Key, st State) (*Client, chan string, func() error) 
 	c := &Client{To: to, Key: k, State: st, Snapshot: func() Report { return Report{Host: "raspberrypi", Problems: []string{"journal : absent"}} },
 		Fallback: func(a event.Alert) { local <- a.Rule },
 		Health:   func(err error) { mu.Lock(); defer mu.Unlock(); health = err },
-		every:    50 * time.Millisecond, retry: 20 * time.Millisecond, grace: 60 * time.Millisecond, outage: 200 * time.Millisecond}
+		every:    50 * time.Millisecond, retry: 20 * time.Millisecond, grace: 60 * time.Millisecond, outage: 500 * time.Millisecond}
 	c.Start()
 	return c, local, func() error { mu.Lock(); defer mu.Unlock(); return health }
 }
@@ -127,8 +127,18 @@ func TestOutage(t *testing.T) {
 		t.Errorf("%+v", m)
 	}
 
+	// Attendre l'accusé de réception : s'il se perdait, l'agent renverrait
+	// l'alerte, ce qui est voulu mais n'est pas testé ici.
+	for range 500 {
+		c.mu.Lock()
+		n := len(c.outbox)
+		c.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	s.srv.Close() // panne
-	time.Sleep(50 * time.Millisecond)
 	c.Alert(event.Alert{Time: time.Now(), Severity: event.Critical, Rule: "critique"})
 	c.Alert(event.Alert{Time: time.Now(), Severity: event.Warning, Rule: "simple"})
 	expect(t, local, "critique")
