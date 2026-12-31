@@ -126,6 +126,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	var bans []ban.Ban
 	st.Load("bans", &bans)
 	d.bans = ban.New(config.Prefixes(cfg.Trusted), bans)
+	d.engine.Local = d.bans.Protected
 	st.Load("senders", &d.senders)
 	forgetSenders(d.senders, config.Prefixes(cfg.Sources.Syslog.AllowFrom))
 

@@ -35,7 +35,7 @@ Alert text, command output and the web interface are currently in French.
 | `ssh-bruteforce` | 6 failures in 5 min (OpenSSH, Dropbear) | warning | critical | 4 h |
 | `proxmox-bruteforce` | 5 failures in 5 min | warning | critical | 4 h |
 | `samba-bruteforce` | 10 failures in 5 min | warning | critical | 4 h |
-| `http-bruteforce` | 10 rejected POSTs (401, 403) in 5 min | warning | warning | 4 h |
+| `http-bruteforce` | 10 rejected POSTs (401, 403, 429) in 5 min | warning | warning | 4 h |
 | `http-probing` | 15 different failing pages (400, 403, 404) in 1 min | info | warning | 4 h |
 | `http-sensitive-files` | 3 files such as `/.env` or `/.git` in 5 min | info | warning | 4 h |
 | `http-exploit` | 1 request (Log4Shell, `../../`, SQL injection...) | info | critical | 24 h |
@@ -52,8 +52,10 @@ Alert text, command output and the web interface are currently in French.
 | `samba-mass-delete` | 100 files deleted in 1 min | warning | warning | |
 
 An attack coming from the LAN is more serious, because it probably means that a
-machine is compromised. Scans from the Internet never stop: they are recorded and
-counted in the daily summary, but not notified.
+machine is compromised. Over IPv6, the machines of the LAN have public addresses: add
+your home's prefix to `trusted`, whose addresses count as the LAN. Scans from the
+Internet never stop: they are recorded and counted in the daily summary, but not
+notified.
 
 Bans only apply once [blocking](#blocking) is enabled. Every rule of this table except
 `keyword` can be tuned or disabled in the configuration, for example:
@@ -190,6 +192,7 @@ The application must see the visitor's address, not Caddy's:
 | `navidrome` | none | yes |
 | `nextcloud` | `trusted_proxies`; read its file, not its container | yes |
 | `paperless` | none | alert only |
+| `radicale` | none | yes |
 | `uptimekuma` | *Trust proxy*, in the reverse proxy settings | alert only |
 | `vaultwarden` | `IP_HEADER=X-Forwarded-For` | yes |
 

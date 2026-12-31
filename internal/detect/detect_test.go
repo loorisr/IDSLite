@@ -91,6 +91,19 @@ func TestLocalAttackerIsCritical(t *testing.T) {
 	}
 }
 
+// L'IPv6 du LAN est publique : sans cela, une machine compromise passerait pour
+// un scan venu d'Internet, qui n'est pas notifié.
+func TestHomeIPv6IsLocal(t *testing.T) {
+	home := netip.MustParsePrefix("2001:db8:1:2::/64")
+	for ip, want := range map[string]event.Severity{"2001:db8:1:2::9": event.Critical, "2001:db8:1:3::9": event.Info, "192.168.8.20": event.Critical} {
+		e, _ := newEngine()
+		e.Local = home.Contains
+		if a := e.Process(get(ip, "/cgi-bin/x/bin/sh", 404)); len(a) != 1 || a[0].Severity != want {
+			t.Errorf("%s : %+v", ip, a)
+		}
+	}
+}
+
 func TestIPv6AttackerRotatesAddress(t *testing.T) {
 	e, _ := newEngine()
 	n := 0
@@ -129,6 +142,11 @@ func TestHTTP(t *testing.T) {
 		want string
 	}{
 		{"même page 404 répétée", repeat(50, func(int) event.Event { return get(ip, "/absent", 404) }), "[]"},
+		{"interface d'un NAS QNAP", []event.Event{get(ip, "/cgi-bin/qid/qlicenseRequest.cgi?sid=qmp&cmd=get_installed_license_list&_dc=17", 200),
+			get(ip, "/cgi-bin/qpkg/A/config.json", 200), get(ip, "/cgi-bin/qpkg/B/config.json", 200), get(ip, "/cgi-bin/qpkg/C/config.json", 200)}, "[]"},
+		{"commande dans cgi-bin", []event.Event{get(ip, "/cgi-bin/luci?cmd=cat+/etc/hosts", 404)}, "[http-exploit]"},
+		{"commande courte dans cgi-bin", []event.Event{get(ip, "/cgi-bin/t.cgi?cmd=id&x=1", 404)}, "[http-exploit]"},
+		{"essais refusés par l'application", repeat(10, func(int) event.Event { ev := get(ip, "/api/login", 429); ev.Method = "POST"; return ev }), "[http-bruteforce]"},
 		{"images manquantes", repeat(50, func(i int) event.Event { return get(ip, fmt.Sprintf("/i/%d.PNG", i), 404) }), "[]"},
 		{"exploration", repeat(20, func(i int) event.Event { return get(ip, fmt.Sprintf("/p%d", i), 404) }), "[http-probing]"},
 		{"fichiers sensibles", []event.Event{get(ip, "/.env", 404), get(ip, "/.git/config", 404), get(ip, "/wp-login.php", 404)}, "[http-sensitive-files]"},

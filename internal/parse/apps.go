@@ -38,6 +38,8 @@ var apps = map[string]App{
 	"nextcloud": {parse: nextcloud},
 	"paperless": {NoBan: true,
 		parse: failure("^\\[[^\\]]+\\] \\[INFO\\] \\[paperless\\.auth\\] Login failed for user `(?P<user>.*)` from (?:private )?IP `(?P<ip>[^`]+)`\\.$")},
+	// L'utilisateur et l'en-tête sont écrits par repr() : pas de retour à la ligne possible.
+	"radicale": {parse: radicale},
 	"uptimekuma": {NoBan: true,
 		parse: failure(`^\S+ \[AUTH\] WARN: (?:Incorrect username or password|(?P<second>Invalid token) provided) for user (?P<user>.*)\. IP=(?P<ip>\S+)$`)},
 	"vaultwarden": {parse: failure(`^\[[^\]]+\]\[vaultwarden::[\w:]+\]\[ERROR\] (?:Username or password is incorrect\. Try again\. IP: (?P<ip>\S+)\. Username: (?P<user>.*)\.|Invalid admin token\. IP: (?P<ip>\S+)|(?P<second>Invalid TOTP code)! Server time: .* IP: (?P<ip>\S+))$`)},
@@ -196,6 +198,24 @@ func navidrome(line string) (ev event.Event, addr string, ok bool) {
 	list := strings.Split(ips[0][1], ",") // Caddy ajoute la vraie adresse à la fin
 	ev.Kind, ev.User = event.AuthFail, strings.Trim(m[2], `"`)
 	return ev, strings.TrimSpace(list[len(list)-1]), true
+}
+
+var radicaleFail = regexp.MustCompile(`^\[[^\]]+\] \[[^\]]+\] \[WARNING\] Failed login attempt from '?([0-9A-Fa-f.:]+)'?(?: \(forwarded for ['"]([^'"]*)['"]\))?: (?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)") \(`)
+
+// radicale répond aux agendas par des 401 normaux avant chaque connexion : seul
+// son log distingue un mauvais mot de passe.
+func radicale(line string) (ev event.Event, addr string, ok bool) {
+	m := radicaleFail.FindStringSubmatch(line)
+	if m == nil {
+		return ev, "", false
+	}
+	addr = m[1]
+	if m[2] != "" { // Caddy ajoute la vraie adresse à la fin
+		list := strings.Split(m[2], ",")
+		addr = strings.TrimSpace(list[len(list)-1])
+	}
+	ev.Kind, ev.User = event.AuthFail, m[3]+m[4]
+	return ev, addr, true
 }
 
 func nextcloud(line string) (ev event.Event, addr string, ok bool) {

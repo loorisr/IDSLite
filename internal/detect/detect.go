@@ -136,9 +136,10 @@ func matchDelete(e *event.Event) (string, bool) {
 }
 
 // matchHTTPLogin se limite à POST : navigateurs, WebDAV et applications mobiles
-// reçoivent normalement un premier 401 en GET ou PROPFIND.
+// reçoivent normalement un premier 401 en GET ou PROPFIND. Le code 429 vient des
+// applications qui limitent elles-mêmes les essais.
 func matchHTTPLogin(e *event.Event) (string, bool) {
-	return e.Vhost + pathOf(e.URI), e.Kind == event.HTTP && e.Method == "POST" && (e.Status == 401 || e.Status == 403)
+	return e.Vhost + pathOf(e.URI), e.Kind == event.HTTP && e.Method == "POST" && (e.Status == 401 || e.Status == 403 || e.Status == 429)
 }
 
 func matchProbing(e *event.Event) (string, bool) {
@@ -152,7 +153,7 @@ func matchProbing(e *event.Event) (string, bool) {
 var (
 	assets    = regexp.MustCompile(`(?i)\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|mp4|webm|m3u8|ts|vtt)$`)
 	sensitive = regexp.MustCompile(`(?i)(?:/\.(?:env|git|svn|hg|aws|ssh|docker|kube|htpasswd|htaccess|vscode|DS_Store|npmrc|bash_history)(?:[./]|$)|/wp-(?:login|config|admin)|/xmlrpc\.php|/(?:phpmyadmin|pma|adminer)|/phpinfo|/server-status$|/id_(?:rsa|ed25519)|/(?:backup|dump|database|db)\.(?:sql|zip|tar|gz|tgz|bak)|/(?:config|settings|credentials|secrets)\.(?:php|json|ya?ml|ini|bak)(?:\.\w+)?$|/actuator/(?:env|heapdump))`)
-	exploit   = regexp.MustCompile(`(?i)(?:\$\{(?:jndi|\$\{|lower:|env:)|(?:\.\.[/\\]){2,}|/etc/(?:passwd|shadow)|/cgi-bin/.*(?:/bin/(?:ba)?sh|cmd=)|/phpunit/.*eval-stdin\.php|union(?:\s|\+|/\*.*?\*/)+(?:all\s+)?select\b|(?:;|\||&&|\x60|\$\()\s*(?:wget|curl|nc|bash|sh)\s|php://(?:input|filter)|/boaform/admin/formLogin|allow_url_include|\bcmd\.exe\b|/hnap1|/shell\?cd)`)
+	exploit   = regexp.MustCompile(`(?i)(?:\$\{(?:jndi|\$\{|lower:|env:)|(?:\.\.[/\\]){2,}|/etc/(?:passwd|shadow)|/cgi-bin/.*(?:/bin/(?:ba)?sh|cmd=(?:[\w.-]*[^\w.&-]|(?:id|ls|ps|cat|env|whoami|uname|ifconfig|reboot)(?:&|$)))|/phpunit/.*eval-stdin\.php|union(?:\s|\+|/\*.*?\*/)+(?:all\s+)?select\b|(?:;|\||&&|\x60|\$\()\s*(?:wget|curl|nc|bash|sh)\s|php://(?:input|filter)|/boaform/admin/formLogin|allow_url_include|\bcmd\.exe\b|/hnap1|/shell\?cd)`)
 	scanners  = regexp.MustCompile(`(?i)\b(?:sqlmap|nikto|nuclei|masscan|zgrab|gobuster|dirbuster|dirsearch|feroxbuster|ffuf|wfuzz|wpscan|nmap|hydra|acunetix|nessus|openvas|l9explore|l9tcpid)\b`)
 )
 
@@ -161,7 +162,8 @@ func matchSensitive(e *event.Event) (string, bool) {
 		return "", false
 	}
 	p := pathOf(e.URI)
-	return p, sensitive.MatchString(p)
+	// L'interface d'un NAS QNAP lit le config.json de chacune de ses applications.
+	return p, sensitive.MatchString(p) && !strings.HasPrefix(p, "/cgi-bin/qpkg/")
 }
 
 func matchExploit(e *event.Event) (string, bool) {
@@ -223,7 +225,10 @@ type Engine struct {
 	// Skip écarte un événement HTTP d'une adresse déjà bloquée, dont les
 	// refus sont eux aussi journalisés par Caddy.
 	Skip func(netip.Addr) bool
-	now  func() time.Time
+	// Local indique les adresses de la maison. L'IPv6 du LAN est publique : seule
+	// la configuration permet de la reconnaître.
+	Local func(netip.Addr) bool
+	now   func() time.Time
 }
 
 func New(rules []Rule, knownLogins []string) *Engine {
@@ -283,13 +288,13 @@ func (e *Engine) Process(ev event.Event) []event.Alert {
 			continue
 		}
 		if values := e.hit(r, source, event.Clean(v, valueLength), now); values != nil {
-			out = append(out, r.alert(&ev, now, describe(r, values)))
+			out = append(out, r.alert(&ev, now, describe(r, values), e.local(ev.IP)))
 		}
 	}
 	return out
 }
 
-func (r *Rule) alert(ev *event.Event, now time.Time, detail string) event.Alert {
+func (r *Rule) alert(ev *event.Event, now time.Time, detail string, local bool) event.Alert {
 	a := event.Alert{Time: now, Rule: r.Name, Severity: r.Severity, Host: ev.Host, Title: r.title, Detail: detail, Ban: r.Ban}
 	if ev.Kind == event.FileOp {
 		a.Detail += "\nUtilisateur Samba : " + ev.User
@@ -299,13 +304,13 @@ func (r *Rule) alert(ev *event.Event, now time.Time, detail string) event.Alert 
 	}
 	if ev.NoBan && a.Ban > 0 {
 		a.Ban = 0
-		if !event.IsLocal(ev.IP) {
+		if !local {
 			a.Detail += "\nPas de blocage automatique : l'adresse peut être falsifiée dans ce log, voir le README."
 		}
 	}
 	if ev.IP.IsValid() {
 		a.IP = ev.IP.String()
-		if event.IsLocal(ev.IP) {
+		if local {
 			a.Severity = r.Local
 		}
 	}
@@ -339,6 +344,10 @@ func shortDuration(d time.Duration) string {
 		s = strings.TrimSuffix(s, "0m")
 	}
 	return s
+}
+
+func (e *Engine) local(ip netip.Addr) bool {
+	return event.IsLocal(ip) || e.Local != nil && e.Local(ip)
 }
 
 // hit enregistre une valeur et renvoie celles de la fenêtre si le seuil est
@@ -397,7 +406,7 @@ func (e *Engine) success(ev event.Event, source string, now time.Time) []event.A
 			rule = "app-bruteforce"
 		}
 		if t := e.tracks[trackKey{rule, source}]; t != nil && now.Before(t.mute) {
-			out = append(out, r.alert(&ev, now, detail))
+			out = append(out, r.alert(&ev, now, detail, e.local(ev.IP)))
 		}
 	}
 	k := ev.Service + "|" + ev.Host + "|" + source
@@ -409,7 +418,7 @@ func (e *Engine) success(ev event.Event, source string, now time.Time) []event.A
 			}
 		}
 		e.known[k], e.dirty = true, true
-		out = append(out, r.alert(&ev, now, detail))
+		out = append(out, r.alert(&ev, now, detail, e.local(ev.IP)))
 	}
 	return out
 }

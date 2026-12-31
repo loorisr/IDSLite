@@ -163,7 +163,7 @@ func (s *Server) alerts(w http.ResponseWriter, r *http.Request) {
 	res.Rules, res.IPs = top(rules), top(ips)
 	for i := range res.IPs {
 		if ip, err := netip.ParseAddr(res.IPs[i].Name); err == nil {
-			res.IPs[i].Local, res.IPs[i].Blocked = event.IsLocal(ip), s.Blocked(ip)
+			res.IPs[i].Local, res.IPs[i].Blocked = s.Allowed(ip), s.Blocked(ip)
 		}
 	}
 	reply(w, res)

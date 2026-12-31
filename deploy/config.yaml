@@ -30,8 +30,9 @@ sources:
 # Receive the alerts of agents installed on other machines, see the README.
 # agents: { listen: ":9913" }
 
-# Addresses that are never blocked. The LAN and Tailscale already are.
-# Add your home's public IP address if it is static.
+# Addresses that are never blocked, and count as the LAN: their attacks are more
+# serious. The LAN and Tailscale already are. Add your home's IPv6 prefix, and its
+# public IP address if it is static.
 trusted: []
 
 # Blocking in Caddy. Enable it after observing for a week or two.
