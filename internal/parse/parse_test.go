@@ -58,6 +58,26 @@ func TestMessage(t *testing.T) {
 	}
 }
 
+// Lignes d'OpenSSH 10.0 (Debian 13) et Dropbear : les deux lignes d'un même essai
+// portent la même session.
+func TestSession(t *testing.T) {
+	for _, tt := range []struct {
+		tag, msg, session string
+		implied           bool
+	}{
+		{"sshd-session", "Invalid user bob from 127.0.0.1 port 38638", "127.0.0.1:38638", true},
+		{"sshd-session", "Failed password for invalid user bob from 127.0.0.1 port 38638 ssh2", "127.0.0.1:38638", false},
+		{"sshd-session", "Connection closed by authenticating user root 127.0.0.1 port 38638 [preauth]", "127.0.0.1:38638", true},
+		{"sshd", "Invalid user bob from 127.0.0.1", "", true},
+		{"dropbear", "Login attempt for nonexistent user from 127.0.0.1:58072", "127.0.0.1:58072", false},
+		{"dropbear", "Exit before auth from <127.0.0.1:58072>: Max auth tries reached - user 'is invalid'", "127.0.0.1:58072", true},
+	} {
+		if ev, ok := Message("h", tt.tag, tt.msg); !ok || ev.Session != tt.session || ev.Implied != tt.implied {
+			t.Errorf("%s : %+v", tt.msg, ev)
+		}
+	}
+}
+
 // Lignes produites par Samba 4.19 avec les options d'audit d'OMV.
 func TestSambaAudit(t *testing.T) {
 	const p = "loris|192.168.8.20|pc|/srv/nas/docs|docs|"

@@ -30,6 +30,12 @@ type Event struct {
 	SecondFactor bool // le mot de passe était bon, pas le second facteur
 	NoBan        bool // adresse falsifiable : alerter sans bloquer
 
+	// Session identifie la connexion, si elle est connue. Implied marque une ligne
+	// qui accompagne souvent un échec déjà écrit pour la même connexion : elle ne
+	// compte que si elle est seule.
+	Session string
+	Implied bool
+
 	Method, Vhost, URI, UserAgent string
 	Status                        int
 

@@ -17,12 +17,21 @@ import (
 
 const maxHashSize = 16 << 20
 
-// DefaultFiles sont les fichiers qu'un intrus modifie pour s'installer.
+// DefaultFiles sont les fichiers qu'un intrus modifie pour s'installer. Les
+// fichiers personnels se limitent à ceux de root : les autres changent trop
+// souvent pour une alerte critique.
 var DefaultFiles = []string{
 	"/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers", "/etc/sudoers.d/*",
 	"/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/*", "/root/.ssh/authorized_keys", "/home/*/.ssh/authorized_keys",
-	"/etc/crontab", "/etc/cron.d/*", "/etc/cron.hourly/*", "/etc/cron.daily/*", "/var/spool/cron/crontabs/*",
-	"/etc/systemd/system/*", "/etc/ld.so.preload", "/etc/pam.d/*", "/etc/profile.d/*", "/etc/rc.local",
+	"/root/.ssh/authorized_keys2", "/home/*/.ssh/authorized_keys2",
+	"/etc/crontab", "/etc/anacrontab", "/etc/cron.d/*", "/etc/cron.hourly/*", "/etc/cron.daily/*", "/etc/cron.weekly/*", "/etc/cron.monthly/*",
+	"/var/spool/cron/crontabs/*",
+	// Le second niveau contient les compléments (ssh.service.d) et les activations (multi-user.target.wants).
+	"/etc/systemd/system/*", "/etc/systemd/system/*/*", "/etc/systemd/user/*", "/etc/systemd/user/*/*",
+	"/root/.config/systemd/user/*", "/root/.config/systemd/user/*/*", "/home/*/.config/systemd/user/*", "/home/*/.config/systemd/user/*/*",
+	"/etc/init.d/*", "/etc/rc.local", "/etc/udev/rules.d/*",
+	"/etc/ld.so.preload", "/etc/pam.d/*", "/etc/profile", "/etc/profile.d/*", "/etc/bash.bashrc",
+	"/root/.bashrc", "/root/.bash_profile", "/root/.bash_login", "/root/.profile",
 	"/etc/docker/daemon.json",
 }
 
@@ -31,6 +40,8 @@ type fileSig struct {
 	Mode uint32 `json:"m"`
 	UID  uint32 `json:"u"`
 	GID  uint32 `json:"g"`
+	// Items décrit le contenu des fichiers connus de reader.
+	Items map[string]string `json:"i,omitzero"`
 
 	stamp [4]int64 // inode, taille, mtime, ctime : évite de relire un fichier inchangé
 }
@@ -82,7 +93,11 @@ func (w *Files) Scan() {
 			if _, done := cur[p]; done {
 				continue
 			}
-			sig, ok, err := signature(full, w.st.Files[p])
+			var read func(string) map[string]string
+			if !w.Canaries {
+				read = reader(p)
+			}
+			sig, ok, err := signature(full, w.st.Files[p], read)
 			if err != nil {
 				failed[p] = true
 				if first {
@@ -99,6 +114,7 @@ func (w *Files) Scan() {
 		}
 	}
 	var changes []string
+	details := map[string][]string{}
 	dirty := !slices.Equal(w.st.Patterns, w.Patterns)
 	for p, sig := range cur {
 		old, ok := w.st.Files[p]
@@ -106,15 +122,21 @@ func (w *Files) Scan() {
 		case !ok:
 			dirty = true
 			if !learned[p] {
-				changes = append(changes, "ajouté : "+p)
+				c := "ajouté : " + p
+				changes = append(changes, c)
+				details[c] = compare(nil, sig.Items)
 			}
 		case !old.same(sig):
 			dirty = true
-			what := "modifié : "
+			c := "modifié : " + p
 			if old.Hash == sig.Hash {
-				what = "droits modifiés : "
+				c = "droits modifiés : " + p
+			} else if old.Items != nil && sig.Items != nil { // sinon, l'ancien contenu n'est pas connu
+				details[c] = compare(old.Items, sig.Items)
 			}
-			changes = append(changes, what+p)
+			changes = append(changes, c)
+		case old.Items == nil && sig.Items != nil: // appris par une version antérieure
+			dirty = true
 		}
 	}
 	for p := range w.st.Files {
@@ -132,21 +154,40 @@ func (w *Files) Scan() {
 		w.State.Save(name, w.st)
 	}
 	if len(changes) > 0 {
-		slices.Sort(changes)
-		n := len(changes)
-		if n > 10 {
-			changes = append(changes[:10], fmt.Sprintf("et %d autres", n-10))
-		}
-		w.Raise(alert(event.Critical, rule, title, strings.Join(changes, "\n")))
+		w.Raise(alert(event.Critical, rule, title, strings.Join(report(changes, details), "\n")))
 	}
+}
+
+// report limite l'alerte à 10 fichiers et à maxDetails lignes de détail.
+func report(changes []string, details map[string][]string) []string {
+	slices.Sort(changes)
+	var out []string
+	room := maxDetails
+	for i, c := range changes {
+		if i == 10 {
+			return append(out, fmt.Sprintf("et %d autres", len(changes)-i))
+		}
+		out = append(out, c)
+		d := details[c]
+		if len(d) > room {
+			if room > 0 {
+				out = append(append(out, d[:room-1]...), fmt.Sprintf("  et %d autres", len(d)-room+1))
+			}
+			room = 0
+			continue
+		}
+		out, room = append(out, d...), room-len(d)
+	}
+	return out
 }
 
 func watched(patterns []string, p string) bool {
 	return slices.ContainsFunc(patterns, func(pat string) bool { ok, _ := filepath.Match(pat, p); return ok })
 }
 
-// signature renvoie ok=false pour ce qui n'est ni un fichier ni un lien.
-func signature(path string, old fileSig) (sig fileSig, ok bool, err error) {
+// signature renvoie ok=false pour ce qui n'est ni un fichier ni un lien. read,
+// s'il existe, décrit le contenu.
+func signature(path string, old fileSig, read func(string) map[string]string) (sig fileSig, ok bool, err error) {
 	fi, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -168,7 +209,7 @@ func signature(path string, old fileSig) (sig fileSig, ok bool, err error) {
 	case !fi.Mode().IsRegular():
 		return sig, false, nil
 	case st != nil && sig.stamp == old.stamp && old.Hash != "":
-		sig.Hash = old.Hash
+		sig.Hash, sig.Items = old.Hash, old.Items
 		return sig, true, nil
 	}
 	f, err := os.Open(path)
@@ -177,9 +218,19 @@ func signature(path string, old fileSig) (sig fileSig, ok bool, err error) {
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, io.LimitReader(f, maxHashSize)); err != nil {
+	var content strings.Builder
+	var to io.Writer = h
+	if read != nil && fi.Size() <= maxDetailSize {
+		to = io.MultiWriter(h, &content)
+	} else {
+		read = nil
+	}
+	if _, err := io.Copy(to, io.LimitReader(f, maxHashSize)); err != nil {
 		return sig, false, err
 	}
 	sig.Hash = hex.EncodeToString(h.Sum(nil))
+	if read != nil {
+		sig.Items = read(content.String())
+	}
 	return sig, true, nil
 }

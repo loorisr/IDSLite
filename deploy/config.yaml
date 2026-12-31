@@ -5,12 +5,16 @@
 sources:
   # Logs of this machine (SSH, sudo...).
   journal: true
+  # Words to look for in journald, see the README. name: the program, * allowed.
+  # journal_keywords:
+  #   - { name: kernel, keywords: [I/O error, segfault] }
 
   # Caddy access log, see the README to enable it.
   files:
     - path: /var/log/caddy/access.log
       format: caddy # or syslog, for a file written by rsyslog, or an application
     # - { path: /srv/nextcloud/data/nextcloud.log, format: nextcloud }
+    # - { path: /var/log/backup.log, keywords: [backup failed] }
 
   # Login failures in container logs, see the README. Adapt to your containers.
   containers:
@@ -55,7 +59,7 @@ web:
   password: "" # at least 12 characters
 
 watch:
-  ports: { enabled: true, ignore: [] } # ignore: port numbers
+  ports: { enabled: true, ignore: [] } # TCP and UDP; ignore: port numbers
   files: { enabled: true, extra: [] } # extra: other files, * patterns allowed
   # Canary files against ransomware, see the README. A bare name is looked up in
   # OMV's Samba audit; a full path is also watched on this machine.

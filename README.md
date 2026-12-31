@@ -43,7 +43,7 @@ Alert text, command output and the web interface are currently in French.
 | `app-bruteforce` | 5 failures in 5 min in an [application](#application-logins) such as Authelia | warning | warning | 4 h, for [some applications](#other-applications) |
 | `second-factor` | 3 rejected second factors in 10 min: the password is known | critical | warning | 4 h |
 | `web-bruteforce` | 5 failures in 5 min on the IDSLite [web interface](#web-interface) | | warning | |
-| `keyword` | one of your [keywords](#keywords) in a container's log | your choice | your choice | |
+| `keyword` | one of your [keywords](#keywords) in a log | your choice | your choice | |
 | `sudo-failure` | 1 failure | warning | warning | |
 | `login-after-bruteforce` | successful login within an hour of a brute force | critical | critical | |
 | `new-login-ip` | login from an address never seen before | warning | info | |
@@ -68,8 +68,9 @@ rules:
 
 On the machine it runs on, IDSLite also reports:
 
-- a new listening TCP port, with the program that opened it;
-- a system file added, changed or removed (accounts, SSH, sudo, cron, systemd...);
+- a new listening TCP or UDP port, with the program that opened it;
+- a system file added, changed or removed (accounts, SSH, sudo, cron, systemd...),
+  with [what changed](#what-changed-in-a-file);
 - a new container, as critical if it can reach the host (privileged, Docker
   socket, `/etc`...);
 - a container that crashes, runs out of memory or becomes unhealthy: recorded in the
@@ -83,6 +84,28 @@ Turn these off under `watch` in the configuration. To be notified of crashes too
 
 The existing state is learned silently on first start, so install IDSLite on a
 clean machine. Network devices are learned for 3 days.
+
+A UDP port is reported once it has stayed open for about a minute, because a mere DNS
+request also opens one for an instant. In the range the kernel uses for clients
+(32768 to 60999), where the number is often random, each program is reported only once,
+except for the ports published by Docker. `watch.ports.ignore` applies to TCP and UDP.
+
+### What changed in a file
+
+For some files, the alert says what changed and not only which file:
+
+```
+modifié : /home/loris/.ssh/authorized_keys
+  ajouté : clé SSH ed25519 SHA256:mtdLAXuK... (loris@laptop)
+modifié : /etc/group
+  ajouté : loris dans le groupe docker
+```
+
+This covers accounts, passwords (never their value), groups, SSH keys, `sudoers`,
+`sshd_config` and `ld.so.preload`. These names, including the text of `sudoers` and
+`sshd_config` rules, go through your notification service. For any other file, such as
+cron jobs, services and `watch.files.extra`, only the path is sent, because the content
+may hold a password.
 
 ## Installation
 
@@ -223,7 +246,8 @@ group named `ip` and optionally `user`. It also starts as alert only. Anchor it 
 
 ## Keywords
 
-Get an alert when a container writes a word of your choice in its log:
+Get an alert when a word of your choice appears in the log of a container, in journald
+or in a file:
 
 ```yaml
 sources:
@@ -235,17 +259,28 @@ sources:
     - name: "*"                       # every container
       keywords: [panic, out of memory, { text: database is locked, cooldown: 1h }]
       ignore: [0 errors]              # lines with this text trigger no keyword
+
+  journal: true
+  journal_keywords:                   # name: the program, as journalctl shows it
+    - { name: kernel, keywords: [I/O error, segfault] }
+    - { name: "smartd*", keywords: [{ text: FAILED, severity: critical }] }
+
+  files:
+    - { path: /var/log/backup.log, keywords: [backup failed] }    # no format needed
+    - { path: /var/log/caddy/access.log, format: caddy, keywords: [/private/] }
 ```
 
 - Upper and lower case are treated the same. A plain text can be anywhere in the
   line; use `regex` for anything more precise.
 - `severity` is `warning` by default. `critical` alerts also go out during quiet
   hours and are not rate limited.
-- After an alert, the same keyword in the same container stays quiet for `cooldown`,
-  10 minutes by default. The next alert says how many lines were skipped.
-- When several entries match a container, all their keywords and `ignore` texts apply
-  to it. Login detection keeps working: add `keywords` to the same entry.
+- After an alert, the same keyword in the same container, program or file stays quiet
+  for `cooldown`, 10 minutes by default. The next alert says how many lines were skipped.
+- When several entries match a container or a program, all their keywords and `ignore`
+  texts apply to it. Login detection keeps working: add `keywords` to the same entry.
 - Short-lived containers such as backup jobs are read too.
+- A name with `*` in `journal_keywords` makes IDSLite read the whole journal instead of a
+  few programs, which uses more CPU on a busy machine.
 - IDSLite never reads its own log, which repeats its alerts.
 - Keywords never block an address: visitors can choose part of what an application
   logs, for example the page they ask for.
@@ -314,7 +349,8 @@ How it behaves:
 
 - **If the Debian VM does not answer**, the agent keeps its alerts (up to 500) and
   sends them later. After 20 seconds it sends critical alerts itself, through its own
-  `notify` section, and it warns you after 5 minutes.
+  `notify` section, and it warns you after 5 minutes. A critical alert it could not send,
+  without a channel or without Internet, is notified by the VM when it comes back.
 - **If the agent goes silent** for 5 minutes, the Debian VM warns you.
 - **The Debian VM cannot run anything on an agent.** Its replies are always empty.
 - The connection is encrypted. Each machine has its own key, and the agent checks that
@@ -483,6 +519,9 @@ open a tunnel with `ssh -L 9912:127.0.0.1:9912 USER@PI_ADDRESS`, then go to
 - `docker ps` shows `healthy` or `unhealthy`. `docker exec idslite /idslite health`
   gives the reason: missing log file, Docker or journald unreachable, notification
   rejected...
+- If a notification service or your Internet connection is down, messages wait in memory
+  (up to 200 per channel) and leave when it comes back, with their original date.
+  Restarting IDSLite empties this queue, but the alerts stay in the history.
 - Problems of an [agent](#raspberry-pi-and-other-linux-hosts-an-agent) do not make the
   main machine unhealthy. They appear in `idslite agents`, in the web interface and in
   the daily summary.

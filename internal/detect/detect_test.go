@@ -70,6 +70,84 @@ func TestBruteforce(t *testing.T) {
 	}
 }
 
+// Une tentative SSH écrit souvent deux lignes, avant ou après l'échec lui-même.
+func TestOneFailurePerAttempt(t *testing.T) {
+	line := func(port int, implied bool) event.Event {
+		ev := fail("203.0.113.1")
+		ev.Session, ev.Implied = fmt.Sprint("203.0.113.1:", port), implied
+		return ev
+	}
+	for name, attempt := range map[string][]bool{"utilisateur inconnu": {true, false}, "utilisateur connu": {false, true}, "sans mot de passe": {true}} {
+		e, _ := newEngine()
+		for i := range 6 {
+			n := 0
+			for _, implied := range attempt {
+				n += len(e.Process(line(i, implied)))
+			}
+			if (n == 1) != (i == 5) {
+				t.Errorf("%s : %d alertes après %d tentatives", name, n, i+1)
+			}
+		}
+	}
+	e, _ := newEngine() // plusieurs mots de passe dans la même connexion
+	n := len(e.Process(line(1, true)))
+	for range 5 {
+		n += len(e.Process(line(1, false)))
+	}
+	if n != 0 || len(e.Process(line(1, false))) != 1 {
+		t.Error("chaque mot de passe refusé doit compter une fois")
+	}
+}
+
+// Un blocage plus court que le délai entre deux alertes est renouvelé dès qu'il
+// expire, et une connexion réussie ensuite reste critique pendant une heure.
+func TestShortBan(t *testing.T) {
+	attack := func(ip string) (at []int, e *Engine, c *clock) {
+		e, c = newEngine()
+		for i := range e.rules {
+			e.rules[i].Ban = 10 * time.Minute
+		}
+		for m := range 31 {
+			for range 6 {
+				if e.Process(fail(ip)) != nil {
+					at = append(at, m)
+				}
+			}
+			c.t = c.t.Add(time.Minute)
+		}
+		return at, e, c
+	}
+	at, e, c := attack("203.0.113.1")
+	if fmt.Sprint(at) != "[0 10 20 30]" {
+		t.Errorf("alertes aux minutes %v", at)
+	}
+	if at, _, _ := attack("192.168.8.20"); fmt.Sprint(at) != "[0]" { // jamais bloquée : ne pas répéter
+		t.Errorf("LAN : alertes aux minutes %v", at)
+	}
+	c.t = c.t.Add(40 * time.Minute)
+	ok := fail("203.0.113.1")
+	ok.Kind = event.AuthOK
+	if a := e.Process(ok); len(a) != 2 || a[0].Rule != LoginAfterBruteforce {
+		t.Errorf("%v", names(a))
+	}
+}
+
+func TestExploitExcerpt(t *testing.T) {
+	e, _ := newEngine()
+	a := e.Process(get("203.0.113.5", "/?a="+strings.Repeat("a", 5000)+"&f=../../etc/passwd", 200))
+	if len(a) != 1 || !strings.Contains(a[0].Detail, "../../etc/passwd") || len(a[0].Detail) > 200 {
+		t.Errorf("%+v", a)
+	}
+}
+
+func BenchmarkLongURI(b *testing.B) {
+	ev := get("203.0.113.5", "/?a="+strings.Repeat("%41b", 60000), 200)
+	b.SetBytes(int64(len(ev.URI)))
+	for b.Loop() {
+		matchExploit(&ev)
+	}
+}
+
 func TestSlowFailuresAreIgnored(t *testing.T) {
 	e, c := newEngine()
 	for range 100 {
@@ -156,10 +234,16 @@ func TestHTTP(t *testing.T) {
 		{"traversée encodée deux fois", []event.Event{get(ip, "/a?f=%252e%252e%252f%252e%252e%252fetc%252fhosts", 200)}, "[http-exploit]"},
 		{"log4shell dans l'agent", []event.Event{func() event.Event { e := get(ip, "/", 200); e.UserAgent = "${jndi:ldap://x}"; return e }()}, "[http-exploit]"},
 		{"injection SQL", []event.Event{get(ip, "/?id=1+UNION+ALL+SELECT+1", 200)}, "[http-exploit]"},
+		{"encodage invalide ailleurs dans l'adresse", []event.Event{get(ip, "/?f=%2e%2e%2f%2e%2e%2fetc%2fhosts&z=%zz&y=%", 200)}, "[http-exploit]"},
+		{"attaque après un long remplissage", []event.Event{get(ip, "/?a="+strings.Repeat("a", 20000)+"%2&f=..%2f..%2fetc/hosts", 200)}, "[http-exploit]"},
+		{"fichier sensible, encodage invalide", []event.Event{get(ip, "/%2eenv", 404), get(ip, "/%zz/%2egit/config", 404), get(ip, "/wp%2dconfig.php", 200)}, "[http-sensitive-files]"},
+		{"pages d'administration absentes", []event.Event{get(ip, "/wp-login.php", 404), get(ip, "/phpmyadmin/", 403), get(ip, "/xmlrpc.php", 404)}, "[http-sensitive-files]"},
 		{"scanner", []event.Event{func() event.Event { e := get(ip, "/", 200); e.UserAgent = "Mozilla/5.0 zgrab/0.x"; return e }()}, "[http-scanner]"},
 		// Trafic légitime courant.
 		{"recherche en anglais", []event.Event{get(ip, "/search?q=credit+union+selection&x=how+to+select+a+union", 200)}, "[]"},
 		{"nextcloud", []event.Event{get(ip, "/remote.php/dav/files/loris/a..b/config.json.txt", 207), get(ip, "/ocs/v2.php/apps/x?format=json", 200), get(ip, "/index.php/apps/files/?dir=/&fileid=3", 200)}, "[]"},
+		{"administration de WordPress", []event.Event{get(ip, "/wp-login.php", 200), get(ip, "/wp-login.php", 302), get(ip, "/wp-admin/", 200), get(ip, "/wp-admin/edit.php", 200), get(ip, "/wp-admin/post.php?post=1", 200), get(ip, "/phpmyadmin/index.php", 200)}, "[]"},
+		{"pourcentage dans une recherche", []event.Event{get(ip, "/search?q=100%&r=50%+off", 200)}, "[]"},
 		{"let's encrypt", []event.Event{get(ip, "/.well-known/acme-challenge/x", 404), get(ip, "/.well-known/carddav", 301), get(ip, "/.well-known/caldav", 301)}, "[]"},
 		{"home assistant", []event.Event{get(ip, "/api/websocket", 101), get(ip, "/api/config/config_entries", 200), get(ip, "/static/translations/config/fr.json", 200)}, "[]"},
 	}

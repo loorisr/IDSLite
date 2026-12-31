@@ -11,7 +11,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/loorisr/idslite/internal/event"
@@ -58,7 +60,7 @@ func (e statusError) Error() string { return fmt.Sprintf("réponse %d : %s", e.c
 // permanent : un mauvais jeton ne deviendra pas valide en réessayant.
 func permanent(err error) bool {
 	var s statusError
-	return errors.As(err, &s) && s.code/100 == 4 && s.code != http.StatusTooManyRequests
+	return errors.As(err, &s) && s.code/100 == 4 && s.code != http.StatusTooManyRequests && s.code != http.StatusRequestTimeout
 }
 
 // limit respecte la taille maximale de chaque service, qui refuserait sinon
@@ -150,6 +152,11 @@ func Format(a event.Alert) (title, body string) {
 	return title, body + a.Detail
 }
 
+const (
+	maxQueue = 200             // messages en attente par canal
+	maxRetry = 5 * time.Minute // entre deux essais pendant une longue panne
+)
+
 // Notifier filtre, limite et envoie en arrière-plan.
 type Notifier struct {
 	Targets    []Target
@@ -159,23 +166,36 @@ type Notifier struct {
 	MaxPerHour int // les alertes critiques ne sont pas limitées
 	Health     func(error)
 
-	client  http.Client
-	queue   chan message
-	mu      sync.Mutex
-	sent    []time.Time
-	skipped int
-	now     func() time.Time
-	backoff time.Duration
+	client   http.Client
+	channels []*channel
+	mu       sync.Mutex
+	sent     []time.Time
+	skipped  int
+	now      func() time.Time
+	backoff  time.Duration
+}
+
+// channel est la file d'un canal : la panne de l'un ne retarde pas les autres.
+type channel struct {
+	Target
+	queue    []message
+	wake     chan struct{}
+	failures int   // échecs consécutifs
+	err      error // dernier problème, nil si tout va bien
 }
 
 type message struct {
 	title, body string
 	sev         event.Severity
+	at          time.Time
 }
 
 func (n *Notifier) init() {
 	n.client.Timeout = 15 * time.Second
-	n.queue = make(chan message, 200)
+	n.channels = nil
+	for _, t := range n.Targets {
+		n.channels = append(n.channels, &channel{Target: t, wake: make(chan struct{}, 1)})
+	}
 	if n.now == nil {
 		n.now = time.Now
 	}
@@ -187,19 +207,55 @@ func (n *Notifier) init() {
 	}
 }
 
-// Start lance l'envoi. Il doit être appelé avant Alert.
+// Start lance l'envoi. Il doit être appelé avant Alert et Send.
 func (n *Notifier) Start(ctx context.Context) {
 	n.init()
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case m := <-n.queue:
-				n.deliver(ctx, m)
+	for _, c := range n.channels {
+		go func() {
+			for ctx.Err() == nil {
+				var retry <-chan time.Time
+				if m, ok := n.next(c); ok {
+					if n.deliver(ctx, c, m) {
+						continue
+					}
+					n.requeue(c, m)
+					retry = time.After(min(n.backoff<<min(c.failures-1, 10), maxRetry))
+				}
+				wake := c.wake
+				if retry != nil { // un nouveau message n'abrège pas l'attente
+					wake = nil
+				}
+				select {
+				case <-ctx.Done():
+				case <-wake:
+				case <-retry:
+				}
 			}
-		}
-	}()
+		}()
+	}
+}
+
+func (n *Notifier) next(c *channel) (m message, ok bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(c.queue) == 0 {
+		return m, false
+	}
+	m = c.queue[0]
+	c.queue = slices.Delete(c.queue, 0, 1)
+	return m, true
+}
+
+// requeue garde l'ordre pendant une brève coupure. Ensuite, les messages passent
+// à tour de rôle : celui que le service refuse toujours ne bloque pas les autres.
+func (n *Notifier) requeue(c *channel, m message) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	at := 0
+	if c.failures > 3 {
+		at = len(c.queue)
+	}
+	c.queue = slices.Insert(c.queue, at, m)
 }
 
 func (n *Notifier) quiet(t time.Time) bool {
@@ -233,46 +289,99 @@ func (n *Notifier) Alert(a event.Alert) {
 		n.skipped = 0
 	}
 	n.mu.Unlock()
-	n.enqueue(message{title, body, a.Severity})
+	n.enqueue(message{title: title, body: body, sev: a.Severity})
 }
 
 // Text envoie un message sans filtrage (résumé quotidien).
-func (n *Notifier) Text(title, body string) { n.enqueue(message{title, body, event.Info}) }
+func (n *Notifier) Text(title, body string) {
+	n.enqueue(message{title: title, body: body, sev: event.Info})
+}
 
+// enqueue ajoute un message à chaque canal. Une file pleine perd le plus ancien
+// des messages les moins graves.
 func (n *Notifier) enqueue(m message) {
-	select {
-	case n.queue <- m:
-	default:
-		slog.Error("file de notifications pleine, message perdu", "title", m.title)
+	m.at = n.now()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, c := range n.channels {
+		c.queue = append(c.queue, m)
+		for len(c.queue) > maxQueue {
+			drop := 0
+			for i := range c.queue {
+				if c.queue[i].sev < c.queue[drop].sev {
+					drop = i
+				}
+			}
+			slog.Error("file de notifications pleine, message perdu", "canal", c.Name, "title", c.queue[drop].title)
+			c.queue = slices.Delete(c.queue, drop, drop+1)
+		}
+		select {
+		case c.wake <- struct{}{}:
+		default:
+		}
 	}
 }
 
-func (n *Notifier) deliver(ctx context.Context, m message) {
+// deliver essaie d'envoyer un message et renvoie false s'il faut réessayer : une
+// coupure d'Internet ne doit pas faire perdre une alerte. Seul un refus définitif
+// l'abandonne.
+func (n *Notifier) deliver(ctx context.Context, c *channel, m message) (done bool) {
+	body := m.body
+	if n.now().Sub(m.at) >= maxRetry {
+		body = "Message du " + m.at.Format("02/01 15:04") + ", envoyé en retard.\n" + body
+	}
+	err := c.send(ctx, &n.client, m.title, body, m.sev)
+	if err == nil {
+		c.failures = 0
+		n.report(c, nil)
+		return true
+	}
+	c.failures++
+	if ctx.Err() != nil {
+		return false
+	}
+	slog.Error("notification échouée", "canal", c.Name, "essai", c.failures, "err", err)
+	if permanent(err) || c.failures > 3 { // une brève coupure n'est pas une panne
+		n.report(c, err)
+	}
+	return permanent(err)
+}
+
+// report signale l'état de tous les canaux après un envoi sur c.
+func (n *Notifier) report(c *channel, err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if c.err = err; err != nil {
+		c.err = fmt.Errorf("%s : %w", c.Name, err)
+	}
+	var errs []error
+	for _, c := range n.channels {
+		errs = append(errs, c.err)
+	}
+	n.Health(errors.Join(errs...))
+}
+
+// Send essaie une seule fois chaque canal, sans filtre ni file, et renvoie true
+// si l'un d'eux a accepté l'alerte. L'appelant réessaie s'il le souhaite.
+func (n *Notifier) Send(ctx context.Context, a event.Alert) bool {
+	title, body := Format(a)
 	var wg sync.WaitGroup
-	errs := make([]error, len(n.Targets))
-	for i, t := range n.Targets {
+	var sent atomic.Bool
+	for _, c := range n.channels {
 		wg.Go(func() {
-			for try := range 4 {
-				err := t.send(ctx, &n.client, m.title, m.body, m.sev)
-				errs[i] = nil
-				if err == nil {
-					return
-				}
-				errs[i] = fmt.Errorf("%s : %w", t.Name, err)
-				slog.Error("notification échouée", "canal", t.Name, "essai", try+1, "err", err)
-				if permanent(err) {
-					return
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(n.backoff << try):
-				}
+			err := c.send(ctx, &n.client, title, body, a.Severity)
+			if err == nil {
+				sent.Store(true)
+			} else {
+				slog.Error("notification échouée", "canal", c.Name, "err", err)
+			}
+			if err == nil || permanent(err) {
+				n.report(c, err)
 			}
 		})
 	}
 	wg.Wait()
-	n.Health(errors.Join(errs...))
+	return sent.Load()
 }
 
 // Test envoie un message à chaque canal et renvoie les erreurs.

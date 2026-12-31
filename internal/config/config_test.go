@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -48,21 +49,28 @@ func TestCanaries(t *testing.T) {
 
 func TestInvalid(t *testing.T) {
 	for in, want := range map[string]string{
-		"blockin: {}":                                                            "blockin",
-		"rules: {ssh-brutforce: {}}":                                             "règle inconnue",
-		"rules: {ssh-bruteforce: {threshold: 0}}":                                "threshold",
-		"sources: {syslog: {listen: ':5514'}}":                                   "allow_from",
-		"sources: {files: [{path: /x, format: nginx}]}":                          "format",
-		"trusted: [1.2.3]":                                                       "adresse ou réseau",
-		"notify: {quiet_hours: '23h'}":                                           "quiet_hours",
-		"notify: {daily_summary: '25:00'}":                                       "daily_summary",
-		"notify: {pushover: {user: a}}":                                          "pushover",
-		"heartbeat: {url: kuma.lan}":                                             "heartbeat",
-		"notify: {telegram: {token: a}}":                                         "telegram",
-		"notify: {min_severity: haute}":                                          "sévérité",
-		"web: {enabled: true}":                                                   "web.password",
-		"web: {enabled: true, password: court}":                                  "12 caractères",
-		"web: {enabled: true, password: assez-long-pour-aller, listen: ':9912'}": "web.listen",
+		"blockin: {}":                                                                       "blockin",
+		"rules: {ssh-brutforce: {}}":                                                        "règle inconnue",
+		"rules: {ssh-bruteforce: {threshold: 0}}":                                           "threshold",
+		"sources: {syslog: {listen: ':5514'}}":                                              "allow_from",
+		"sources: {files: [{path: /x, format: nginx}]}":                                     "format",
+		"sources: {files: [{path: /x}]}":                                                    "format",
+		"sources: {files: [{path: /x, format: nginx, keywords: [a]}]}":                      "format",
+		"sources: {files: [{path: /x, keywords: ['']}]}":                                    "text ou regex",
+		"sources: {files: [{path: /x, keyword: [a]}]}":                                      "keyword",
+		"sources: {journal: true, journal_keywords: [{name: kernel}]}":                      "journal_keywords",
+		"sources: {journal: true, journal_keywords: [{keywords: [a]}]}":                     "journal_keywords",
+		"sources: {journal_keywords: [{name: kernel, keywords: [a]}]}":                      "journal: true",
+		"trusted: [1.2.3]":                                                                  "adresse ou réseau",
+		"notify: {quiet_hours: '23h'}":                                                      "quiet_hours",
+		"notify: {daily_summary: '25:00'}":                                                  "daily_summary",
+		"notify: {pushover: {user: a}}":                                                     "pushover",
+		"heartbeat: {url: kuma.lan}":                                                        "heartbeat",
+		"notify: {telegram: {token: a}}":                                                    "telegram",
+		"notify: {min_severity: haute}":                                                     "sévérité",
+		"web: {enabled: true}":                                                              "web.password",
+		"web: {enabled: true, password: court}":                                             "12 caractères",
+		"web: {enabled: true, password: assez-long-pour-aller, listen: ':9912'}":            "web.listen",
 		"web: {enabled: true, password: assez-long-pour-aller, listen: '192.168.8.5:9912'}": "web.listen",
 		"web: {enabled: true, password: assez-long-pour-aller, listen: '127.0.0.1:9911'}":   "différents",
 		"watch: {firewall: [{chain: INPUT, expect: '('}]}":                                  "firewall",
@@ -149,5 +157,30 @@ sources:
 	}
 	if b.Parser.Name != "" || b.Words[0].Severity != event.Critical || b.Words[0].Cooldown != time.Hour || !b.Words[0].Expr.MatchString("Exit CODE 3") {
 		t.Errorf("%+v", b)
+	}
+}
+
+func TestJournalKeywords(t *testing.T) {
+	parse := func(names ...string) *Config {
+		in := "sources:\n  journal: true\n  journal_keywords:\n"
+		for _, n := range names {
+			in += "    - { name: '" + n + "', keywords: [I/O error] }\n"
+		}
+		c, err := Parse([]byte(in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := parse("kernel", "postfix/smtpd")
+	if tags := c.JournalTags(); !slices.Contains(tags, "sshd") || !slices.Contains(tags, "kernel") || !slices.Contains(tags, "postfix/smtpd") {
+		t.Error(tags)
+	}
+	if tags := parse("kernel", "borg*").JournalTags(); tags != nil {
+		t.Error("un motif demande tout le journal : ", tags)
+	}
+	p := parse("*").Sources.JournalKeywords[0]
+	if !p.Match("kernel") || !p.Match("postfix/smtpd") || c.Sources.JournalKeywords[0].Match("kernel2") {
+		t.Error("Match")
 	}
 }

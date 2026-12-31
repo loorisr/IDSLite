@@ -27,8 +27,10 @@ const maxOutbox = 500
 type Client struct {
 	To       string // adresse:port
 	Key      Key
-	Snapshot func() Report     // état de cette machine, sans les alertes
-	Fallback func(event.Alert) // prévenir sans passer par la machine centrale
+	Snapshot func() Report // état de cette machine, sans les alertes
+	// Fallback prévient sans passer par la machine centrale et renvoie false si
+	// rien n'est parti.
+	Fallback func(context.Context, event.Alert) bool
 	State    State
 	Health   func(error)
 
@@ -109,11 +111,11 @@ func (c *Client) Run(ctx context.Context) {
 			slog.Error("machine centrale injoignable, nouvel essai régulier", "err", err)
 		}
 		if time.Since(down) >= c.grace {
-			c.fallback()
+			c.fallback(ctx)
 		}
 		if !warned && time.Since(down) >= c.outage {
 			warned = true
-			c.Fallback(event.Alert{Time: time.Now(), Severity: event.Warning, Rule: "central-unreachable", Title: "Machine centrale injoignable",
+			c.Fallback(ctx, event.Alert{Time: time.Now(), Severity: event.Warning, Rule: "central-unreachable", Title: "Machine centrale injoignable",
 				Detail: fmt.Sprintf("%s ne répond pas : %v\nD'ici son retour, cette machine envoie elle-même ses alertes critiques.", c.To, err)})
 		}
 		select {
@@ -124,22 +126,28 @@ func (c *Client) Run(ctx context.Context) {
 	}
 }
 
-// fallback notifie directement les alertes critiques en attente.
-func (c *Client) fallback() {
+// fallback notifie directement les alertes critiques en attente. Une alerte qui
+// n'a pas pu partir, faute de canal ou de réseau, reste à notifier : au prochain
+// essai, ou par la machine centrale à son retour.
+func (c *Client) fallback(ctx context.Context) {
 	c.mu.Lock()
-	var urgent []event.Alert
-	for i := range c.outbox {
-		if a := &c.outbox[i]; a.Severity == event.Critical && !a.Notified {
-			a.Notified = true
-			urgent = append(urgent, a.Alert)
+	var urgent []Alert
+	for _, a := range c.outbox {
+		if a.Severity == event.Critical && !a.Notified {
+			urgent = append(urgent, a)
 		}
-	}
-	if len(urgent) > 0 {
-		c.save()
 	}
 	c.mu.Unlock()
 	for _, a := range urgent {
-		c.Fallback(a)
+		if !c.Fallback(ctx, a.Alert) {
+			return
+		}
+		c.mu.Lock()
+		if i := slices.IndexFunc(c.outbox, func(o Alert) bool { return o.ID == a.ID }); i >= 0 {
+			c.outbox[i].Notified = true
+			c.save()
+		}
+		c.mu.Unlock()
 	}
 }
 

@@ -41,10 +41,11 @@ type Config struct {
 	} `yaml:"heartbeat"`
 
 	Sources struct {
-		Journal    bool        `yaml:"journal"`
-		Files      []File      `yaml:"files"`
-		Containers []Container `yaml:"containers"`
-		Syslog     struct {
+		Journal         bool        `yaml:"journal"`
+		JournalKeywords []Program   `yaml:"journal_keywords"`
+		Files           []File      `yaml:"files"`
+		Containers      []Container `yaml:"containers"`
+		Syslog          struct {
 			Listen       string        `yaml:"listen"`
 			AllowFrom    []Prefix      `yaml:"allow_from"`
 			SilenceAfter time.Duration `yaml:"silence_after"`
@@ -140,21 +141,53 @@ type Config struct {
 
 type File struct {
 	Path   string `yaml:"path"`
-	Format string `yaml:"format"`
+	Format string `yaml:"format"` // facultatif si l'entrée ne sert qu'aux mots-clés
+	Search `yaml:",inline"`
+}
+
+// Program désigne un ou plusieurs programmes dans journald.
+type Program struct {
+	Name   string `yaml:"name"` // * et ? admis
+	Search `yaml:",inline"`
+}
+
+// Search décrit les mots-clés à chercher dans un log.
+type Search struct {
+	Keywords []Keyword `yaml:"keywords"`
+	Ignore   []string  `yaml:"ignore"` // une ligne avec un de ces textes ne déclenche aucun mot-clé
+
+	Words       []watch.Keyword  `yaml:"-"`
+	IgnoreExprs []*regexp.Regexp `yaml:"-"`
+}
+
+func (s *Search) empty() bool { return s.Keywords == nil && s.Ignore == nil }
+
+func (s *Search) compile(name string) error {
+	for i := range s.Keywords {
+		w, err := s.Keywords[i].compile()
+		if err != nil {
+			return fmt.Errorf("%s : %w", name, err)
+		}
+		s.Words = append(s.Words, w)
+	}
+	for _, t := range s.Ignore {
+		if t == "" {
+			return fmt.Errorf("%s : texte vide dans ignore", name)
+		}
+		s.IgnoreExprs = append(s.IgnoreExprs, regexp.MustCompile("(?i)"+regexp.QuoteMeta(t)))
+	}
+	return nil
 }
 
 // Container désigne un ou plusieurs conteneurs dont lire les logs.
 type Container struct {
-	Name         string    `yaml:"name"`          // * et ? admis
-	App          string    `yaml:"app"`           // déduit du nom s'il est absent
-	LoginFailure string    `yaml:"login_failure"` // expression régulière, à la place de app
-	Ban          *bool     `yaml:"ban"`
-	Keywords     []Keyword `yaml:"keywords"`
-	Ignore       []string  `yaml:"ignore"` // une ligne avec un de ces textes ne déclenche aucun mot-clé
+	Name         string `yaml:"name"`          // * et ? admis
+	App          string `yaml:"app"`           // déduit du nom s'il est absent
+	LoginFailure string `yaml:"login_failure"` // expression régulière, à la place de app
+	Ban          *bool  `yaml:"ban"`
+	Search       `yaml:",inline"`
 
-	Parser      parse.App        `yaml:"-"` // sans nom si l'entrée ne sert qu'aux mots-clés
-	Words       []watch.Keyword  `yaml:"-"`
-	IgnoreExprs []*regexp.Regexp `yaml:"-"`
+	Parser parse.App `yaml:"-"` // sans nom si l'entrée ne sert qu'aux mots-clés
 }
 
 // Keyword est un simple texte, ou un texte ou une expression avec des réglages.
@@ -206,18 +239,8 @@ func (c *Container) resolve() error {
 	if _, err := path.Match(c.Name, ""); c.Name == "" || err != nil {
 		return fmt.Errorf("name manquant ou invalide (%q)", c.Name)
 	}
-	for i := range c.Keywords {
-		w, err := c.Keywords[i].compile()
-		if err != nil {
-			return fmt.Errorf("%s : %w", c.Name, err)
-		}
-		c.Words = append(c.Words, w)
-	}
-	for _, s := range c.Ignore {
-		if s == "" {
-			return fmt.Errorf("%s : texte vide dans ignore", c.Name)
-		}
-		c.IgnoreExprs = append(c.IgnoreExprs, regexp.MustCompile("(?i)"+regexp.QuoteMeta(s)))
+	if err := c.compile(c.Name); err != nil {
+		return err
 	}
 	var ok bool
 	switch {
@@ -233,7 +256,7 @@ func (c *Container) resolve() error {
 			return fmt.Errorf("%s : application inconnue %q (%s)", c.Name, c.App, strings.Join(parse.AppNames(), ", "))
 		}
 	default:
-		if c.Parser, ok = parse.FindApp(c.Name); !ok && c.Keywords == nil && c.Ignore == nil {
+		if c.Parser, ok = parse.FindApp(c.Name); !ok && c.empty() {
 			return fmt.Errorf("%s : application non reconnue, préciser app (%s), login_failure ou keywords", c.Name, strings.Join(parse.AppNames(), ", "))
 		}
 	}
@@ -318,10 +341,27 @@ func (c *Config) validate() error {
 	var errs []error
 	fail := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 
-	for _, f := range c.Sources.Files {
-		if f.Path == "" || (f.Format != "caddy" && f.Format != "syslog" && !slices.Contains(parse.AppNames(), f.Format)) {
-			fail("sources.files : il faut un path et un format caddy, syslog ou une application (%q, %q)", f.Path, f.Format)
+	for i := range c.Sources.Files {
+		f := &c.Sources.Files[i]
+		known := f.Format == "caddy" || f.Format == "syslog" || slices.Contains(parse.AppNames(), f.Format)
+		if f.Path == "" || !known && (f.Format != "" || f.empty()) {
+			fail("sources.files : il faut un path et un format caddy, syslog ou une application, ou des keywords (%q, %q)", f.Path, f.Format)
 		}
+		if err := f.compile(f.Path); err != nil {
+			fail("sources.files : %w", err)
+		}
+	}
+	for i := range c.Sources.JournalKeywords {
+		p := &c.Sources.JournalKeywords[i]
+		if _, err := path.Match(p.Name, ""); p.Name == "" || err != nil || p.empty() {
+			fail("sources.journal_keywords : il faut un name valide et des keywords (%q)", p.Name)
+		}
+		if err := p.compile(p.Name); err != nil {
+			fail("sources.journal_keywords : %w", err)
+		}
+	}
+	if len(c.Sources.JournalKeywords) > 0 && !c.Sources.Journal {
+		fail("sources.journal_keywords demande journal: true")
 	}
 	for i := range c.Sources.Containers {
 		if err := c.Sources.Containers[i].resolve(); err != nil {
@@ -432,6 +472,25 @@ func (c *Config) validate() error {
 func clock(s string) (time.Duration, error) {
 	t, err := time.Parse("15:04", strings.TrimSpace(s))
 	return time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute, err
+}
+
+// JournalTags liste les programmes à lire dans journald, ou nil pour les lire tous.
+func (c *Config) JournalTags() []string {
+	tags := slices.Clone(parse.JournalTags)
+	for _, p := range c.Sources.JournalKeywords {
+		if strings.ContainsAny(p.Name, `*?[\`) {
+			return nil
+		}
+		tags = append(tags, p.Name)
+	}
+	return tags
+}
+
+// Match indique si le programme est désigné. Contrairement à path.Match, *
+// couvre aussi « postfix/smtpd ».
+func (p *Program) Match(name string) bool {
+	ok, _ := path.Match(strings.ReplaceAll(p.Name, "/", "\x00"), strings.ReplaceAll(name, "/", "\x00"))
+	return ok
 }
 
 // LocalCanaries renvoie les pièges désignés par un chemin complet, surveillés

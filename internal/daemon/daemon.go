@@ -2,6 +2,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -254,34 +255,21 @@ func serve(ctx context.Context, l net.Listener, h http.Handler) {
 }
 
 func (d *Daemon) startSources(ctx context.Context, run func(func())) {
+	keywords, self := &watch.Keywords{Raise: d.raise}, docker.SelfID()
 	if d.cfg.Sources.Journal {
 		d.register("journal")
 		run(func() {
-			source.Journal(ctx, d.cfg.HostRoot, parse.JournalTags, d.setHealth("journal"), func(tag, msg string) {
-				d.count("journal")
-				d.message(d.host, tag, msg)
+			source.Journal(ctx, d.cfg.HostRoot, d.cfg.JournalTags(), self, d.setHealth("journal"), func(tag, msg string) {
+				d.journalLine(keywords, tag, msg)
 			})
 		})
 	}
-	for _, f := range d.cfg.Sources.Files {
+	for i := range d.cfg.Sources.Files {
+		f := &d.cfg.Sources.Files[i]
 		d.register(f.Path)
 		run(func() {
 			source.Tail(ctx, d.cfg.HostRoot+f.Path, time.Second, d.setHealth(f.Path), func(line []byte) {
-				d.count(f.Path)
-				if f.Format == "caddy" {
-					if ev, ok := parse.Caddy(d.host, line); ok {
-						d.event(ev)
-					}
-				} else if app, ok := parse.FindApp(f.Format); ok {
-					if ev, ok := app.Parse(d.host, strings.TrimRight(string(line), "\r\n")); ok {
-						d.event(ev)
-					}
-				} else if host, tag, msg, ok := parse.Syslog(string(line)); ok {
-					if host == "" {
-						host = d.host
-					}
-					d.message(host, tag, msg)
-				}
+				d.fileLine(keywords, f, self, line)
 			})
 		})
 	}
@@ -293,12 +281,50 @@ func (d *Daemon) startSources(ctx context.Context, run func(func())) {
 		wanted = append(wanted, source.Container{Pattern: c.Name, Health: d.setHealth("conteneur " + c.Name)})
 	}
 	client := docker.New(d.cfg.Watch.Docker.Socket)
-	keywords := &watch.Keywords{Raise: d.raise}
 	run(func() {
-		source.Containers(ctx, client, docker.SelfID(), 10*time.Second, wanted, func(name, line string, entries []int) {
+		source.Containers(ctx, client, self, 10*time.Second, wanted, func(name, line string, entries []int) {
 			d.containerLine(keywords, name, line, entries)
 		})
 	})
+}
+
+func (d *Daemon) journalLine(k *watch.Keywords, tag, msg string) {
+	d.count("journal")
+	d.message(d.host, tag, msg)
+	var words []watch.Keyword
+	var ignore []*regexp.Regexp
+	for i := range d.cfg.Sources.JournalKeywords {
+		if p := &d.cfg.Sources.JournalKeywords[i]; p.Match(tag) {
+			words, ignore = append(words, p.Words...), append(ignore, p.IgnoreExprs...)
+		}
+	}
+	k.Scan("journald, "+tag, msg, words, ignore)
+}
+
+func (d *Daemon) fileLine(k *watch.Keywords, f *config.File, self string, raw []byte) {
+	d.count(f.Path)
+	if f.Format == "caddy" {
+		if ev, ok := parse.Caddy(d.host, raw); ok {
+			d.event(ev)
+		}
+		if len(f.Words) == 0 { // ce log est souvent volumineux : ne pas copier la ligne pour rien
+			return
+		}
+	}
+	line := strings.TrimRight(string(raw), "\r\n")
+	host, tag, msg, isSyslog := parse.Syslog(line)
+	if app, ok := parse.FindApp(f.Format); ok {
+		if ev, ok := app.Parse(d.host, line); ok {
+			d.event(ev)
+		}
+	} else if f.Format == "syslog" && isSyslog {
+		d.message(cmp.Or(host, d.host), tag, msg)
+	}
+	// rsyslog recopie peut-être ici le log d'IDSLite, qui répète ses alertes.
+	if isSyslog && (tag == "idslite" || len(self) > 12 && tag == self[:12]) {
+		return
+	}
+	k.Scan(f.Path, line, f.Words, f.IgnoreExprs)
 }
 
 // containerLine applique à une ligne la première application reconnue et les

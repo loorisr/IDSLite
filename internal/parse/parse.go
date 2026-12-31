@@ -16,9 +16,9 @@ import (
 )
 
 var (
-	sshFailed   = regexp.MustCompile(`^Failed (\S+) for (?:invalid user )?(.*) from (\S+) port \d+(?: ssh2)?$`)
-	sshInvalid  = regexp.MustCompile(`^Invalid user (.*) from (\S+)(?: port \d+)?$`)
-	sshClosed   = regexp.MustCompile(`^(?:Connection (?:closed|reset) by|Disconnected from) authenticating user (.*) (\S+) port \d+ \[preauth\]$`)
+	sshFailed   = regexp.MustCompile(`^Failed (\S+) for (?:invalid user )?(.*) from (\S+) port (\d+)(?: ssh2)?$`)
+	sshInvalid  = regexp.MustCompile(`^Invalid user (.*) from (\S+)(?: port (\d+))?$`)
+	sshClosed   = regexp.MustCompile(`^(?:Connection (?:closed|reset) by|Disconnected from) authenticating user (.*) (\S+) port (\d+) \[preauth\]$`)
 	sshAccepted = regexp.MustCompile(`^Accepted \S+ for (.*) from (\S+) port \d+(?: ssh2)?(?:: .*)?$`)
 
 	dropbearBad = regexp.MustCompile(`^Bad (?:PAM )?password attempt for '(.*)' from (\S+)$`)
@@ -136,7 +136,7 @@ func rfc5424(s string) (host, tag, msg string, ok bool) {
 // Message interprète le message d'un programme connu.
 func Message(host, tag, msg string) (event.Event, bool) {
 	ev := event.Event{Host: host}
-	var addr string
+	var addr, port string
 	hasPort := false
 	switch tag {
 	case "sshd", "sshd-session":
@@ -145,11 +145,11 @@ func Message(host, tag, msg string) (event.Event, bool) {
 			if m[1] == "publickey" { // un client légitime propose souvent plusieurs clés
 				return ev, false
 			}
-			ev.Kind, ev.User, addr = event.AuthFail, m[2], m[3]
+			ev.Kind, ev.User, addr, port = event.AuthFail, m[2], m[3], m[4]
 		} else if m := sshInvalid.FindStringSubmatch(msg); m != nil {
-			ev.Kind, ev.User, addr = event.AuthFail, m[1], m[2]
+			ev.Kind, ev.User, addr, port, ev.Implied = event.AuthFail, m[1], m[2], m[3], true
 		} else if m := sshClosed.FindStringSubmatch(msg); m != nil {
-			ev.Kind, ev.User, addr = event.AuthFail, m[1], m[2]
+			ev.Kind, ev.User, addr, port, ev.Implied = event.AuthFail, m[1], m[2], m[3], true
 		} else if m := sshAccepted.FindStringSubmatch(msg); m != nil {
 			ev.Kind, ev.User, addr = event.AuthOK, m[1], m[2]
 		}
@@ -158,7 +158,7 @@ func Message(host, tag, msg string) (event.Event, bool) {
 		if m := dropbearBad.FindStringSubmatch(msg); m != nil {
 			ev.Kind, ev.User, addr = event.AuthFail, m[1], m[2]
 		} else if m := dropbearUnknown.FindStringSubmatch(msg); m != nil {
-			ev.Kind, ev.User, addr = event.AuthFail, "(inexistant)", m[1]
+			ev.Kind, ev.User, addr, ev.Implied = event.AuthFail, "(inexistant)", m[1], strings.HasPrefix(msg, "Exit")
 		} else if m := dropbearOK.FindStringSubmatch(msg); m != nil {
 			ev.Kind, ev.User, addr = event.AuthOK, m[1], m[2]
 		}
@@ -211,6 +211,11 @@ func Message(host, tag, msg string) (event.Event, bool) {
 		return ev, false
 	}
 	ev.IP, ev.User = ip, event.Clean(ev.User, 64)
+	if hasPort {
+		ev.Session = addr
+	} else if port != "" {
+		ev.Session = addr + ":" + port
+	}
 	return ev, true
 }
 

@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/loorisr/idslite/internal/hostexec"
@@ -137,15 +138,20 @@ func (t *tailer) drain() {
 	}
 }
 
-// Journal suit journald pour les programmes donnés, avec le journalctl de
-// l'hôte : root est la racine de l'hôte vue depuis un conteneur, ou "".
-func Journal(ctx context.Context, root string, tags []string, health func(error), fn func(tag, msg string)) {
-	args := []string{"--follow", "--lines=0", "--output=json", "--output-fields=MESSAGE,SYSLOG_IDENTIFIER"}
+// Journal suit journald pour les programmes donnés, ou tous si tags est vide,
+// avec le journalctl de l'hôte : root est la racine de l'hôte vue depuis un
+// conteneur, ou "". container est le conteneur d'IDSLite, ou "".
+func Journal(ctx context.Context, root string, tags []string, container string, health func(error), fn func(tag, msg string)) {
+	own := self{container: container}
+	if root == "" { // dans un conteneur, les numéros de processus ne sont pas ceux de l'hôte
+		own.pid = strconv.Itoa(os.Getpid())
+	}
+	args := []string{"--follow", "--lines=0", "--output=json", "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID,CONTAINER_ID_FULL"}
 	for _, t := range tags {
 		args = append(args, "--identifier="+t)
 	}
 	for ctx.Err() == nil {
-		if err := journalOnce(ctx, root, args, health, fn); ctx.Err() == nil {
+		if err := journalOnce(ctx, root, args, own, health, fn); ctx.Err() == nil {
 			health(fmt.Errorf("journalctl arrêté : %v", err))
 			slog.Error("journalctl arrêté, nouvel essai dans 10 s", "err", err)
 			sleep(ctx, 10*time.Second)
@@ -153,7 +159,7 @@ func Journal(ctx context.Context, root string, tags []string, health func(error)
 	}
 }
 
-func journalOnce(ctx context.Context, root string, args []string, health func(error), fn func(tag, msg string)) error {
+func journalOnce(ctx context.Context, root string, args []string, own self, health func(error), fn func(tag, msg string)) error {
 	cmd := hostexec.Command(ctx, root, "journalctl", args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -170,7 +176,7 @@ func journalOnce(ctx context.Context, root string, args []string, health func(er
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 0, 16<<10), maxLine)
 	for sc.Scan() {
-		if tag, msg, ok := journalEntry(sc.Bytes()); ok {
+		if tag, msg, ok := journalEntry(sc.Bytes(), own); ok {
 			fn(tag, msg)
 		}
 	}
@@ -185,12 +191,18 @@ func journalOnce(ctx context.Context, root string, args []string, health func(er
 	return errors.New("fin inattendue")
 }
 
-func journalEntry(b []byte) (tag, msg string, ok bool) {
+// self reconnaît les lignes écrites par IDSLite : une alerte sur un mot-clé répète
+// ce mot, et tournerait en boucle. journald garantit ces deux champs.
+type self struct{ pid, container string }
+
+func journalEntry(b []byte, own self) (tag, msg string, ok bool) {
 	var e struct {
-		Tag string          `json:"SYSLOG_IDENTIFIER"`
-		Msg json.RawMessage `json:"MESSAGE"`
+		Tag       string          `json:"SYSLOG_IDENTIFIER"`
+		Msg       json.RawMessage `json:"MESSAGE"`
+		PID       string          `json:"_PID"`
+		Container string          `json:"CONTAINER_ID_FULL"`
 	}
-	if json.Unmarshal(b, &e) != nil {
+	if json.Unmarshal(b, &e) != nil || e.PID != "" && e.PID == own.pid || e.Container != "" && e.Container == own.container {
 		return "", "", false
 	}
 	if json.Unmarshal(e.Msg, &msg) != nil {

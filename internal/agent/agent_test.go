@@ -98,7 +98,7 @@ func newClient(to string, k Key, st State) (*Client, chan string, func() error) 
 	var mu sync.Mutex
 	var health error
 	c := &Client{To: to, Key: k, State: st, Snapshot: func() Report { return Report{Host: "raspberrypi", Problems: []string{"journal : absent"}} },
-		Fallback: func(a event.Alert) { local <- a.Rule },
+		Fallback: func(_ context.Context, a event.Alert) bool { local <- a.Rule; return true },
 		Health:   func(err error) { mu.Lock(); defer mu.Unlock(); health = err },
 		every:    50 * time.Millisecond, retry: 20 * time.Millisecond, grace: 60 * time.Millisecond, outage: 500 * time.Millisecond}
 	c.Start()
@@ -167,6 +167,33 @@ func TestOutage(t *testing.T) {
 	if err := health(); err == nil || !strings.Contains(err.Error(), "clé refusée") {
 		t.Error(err)
 	}
+}
+
+// Un agent qui n'a pas pu prévenir lui-même, faute de canal ou d'Internet, laisse
+// la machine centrale le faire à son retour.
+func TestFailedFallback(t *testing.T) {
+	st := newMemory()
+	s := newCentral(t, st)
+	s.serve(t)
+	k, err := s.Add("pi4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.srv.Close()
+	c, _, _ := newClient(s.addr, k, newMemory())
+	tried := make(chan string, 100)
+	c.Fallback = func(_ context.Context, a event.Alert) bool { tried <- a.Rule; return a.Rule == "partie" }
+	go c.Run(t.Context())
+	c.Alert(event.Alert{Time: time.Now(), Severity: event.Critical, Rule: "partie"})
+	c.Alert(event.Alert{Time: time.Now(), Severity: event.Critical, Rule: "perdue"})
+	for _, want := range []string{"partie", "perdue", "perdue"} { // seule l'alerte en échec est réessayée
+		expect(t, tried, want)
+	}
+	s = &central{addr: s.addr, got: s.got, Server: newCentral(t, st).Server}
+	s.Receive = func(a event.Alert, notify bool) { s.got <- fmt.Sprintf("%s notify=%t", a.Rule, notify) }
+	s.serve(t)
+	expect(t, s.got, "partie notify=false")
+	expect(t, s.got, "perdue notify=true")
 }
 
 func TestAccess(t *testing.T) {

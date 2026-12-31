@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -21,14 +22,15 @@ func (d *Daemon) report() agent.Report {
 	return agent.Report{Host: d.host, Started: d.started, Problems: problems, Sources: d.sources()}
 }
 
-// fallback prévient directement quand la machine centrale ne répond pas.
-func (d *Daemon) fallback(a event.Alert) {
+// fallback prévient directement quand la machine centrale ne répond pas, et
+// renvoie false si rien n'est parti.
+func (d *Daemon) fallback(ctx context.Context, a event.Alert) bool {
 	if a.Host == "" { // alerte au sujet de la liaison, pas encore enregistrée
 		a.Host = d.host
 		d.record(a, true)
-		return
+		return true
 	}
-	d.notifier.Alert(a)
+	return d.notifier.Send(ctx, a)
 }
 
 // machines résume l'état des agents.

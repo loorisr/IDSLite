@@ -18,14 +18,15 @@ type Keyword struct {
 	Cooldown time.Duration
 }
 
-// Keywords cherche les mots-clés de l'utilisateur dans les logs des conteneurs.
+// Keywords cherche les mots-clés de l'utilisateur dans les logs des conteneurs, de
+// journald et des fichiers.
 // Une ligne peut contenir du texte choisi par un visiteur : elle sert à alerter,
 // jamais à bloquer.
 type Keywords struct {
 	Raise Raise
 
 	mu    sync.Mutex
-	state map[[2]string]*keywordState // conteneur, mot-clé
+	state map[[2]string]*keywordState // source, mot-clé
 }
 
 type keywordState struct {
@@ -40,7 +41,7 @@ const (
 
 // Scan signale les mots-clés présents dans la ligne. Si un mot-clé figure deux
 // fois dans la liste, le premier l'emporte.
-func (k *Keywords) Scan(container, line string, words []Keyword, ignore []*regexp.Regexp) {
+func (k *Keywords) Scan(source, line string, words []Keyword, ignore []*regexp.Regexp) {
 	var found []string
 next:
 	for _, w := range words {
@@ -61,8 +62,8 @@ next:
 			}
 		}
 		found = append(found, w.Label)
-		if skipped, ok := k.allow(container, w, time.Now()); ok {
-			detail := container + " : « " + w.Label + " »\n" + excerpt(line, at[0])
+		if skipped, ok := k.allow(source, w, time.Now()); ok {
+			detail := source + " : « " + w.Label + " »\n" + excerpt(line, at[0])
 			if skipped > 0 {
 				detail += fmt.Sprintf("\n(+%d fois depuis l'alerte précédente)", skipped)
 			}
@@ -71,10 +72,10 @@ next:
 	}
 }
 
-func (k *Keywords) allow(container string, w Keyword, now time.Time) (skipped int, ok bool) {
+func (k *Keywords) allow(source string, w Keyword, now time.Time) (skipped int, ok bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	id := [2]string{container, w.Label}
+	id := [2]string{source, w.Label}
 	s := k.state[id]
 	if s == nil {
 		if len(k.state) >= maxKeywordStates || k.state == nil { // conteneurs au nom aléatoire

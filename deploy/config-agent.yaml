@@ -10,6 +10,8 @@
 
 sources:
   journal: true
+  # journal_keywords: # words to look for in journald, see the README
+  #   - { name: kernel, keywords: [I/O error, segfault] }
   # containers: # login failures and keywords in container logs, see the README
   #   - { name: vaultwarden }
   #   - { name: "*", keywords: [panic, out of memory] }

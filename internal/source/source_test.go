@@ -52,11 +52,28 @@ func TestTail(t *testing.T) {
 }
 
 func TestJournalEntry(t *testing.T) {
-	tag, msg, ok := journalEntry([]byte(`{"SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Invalid user a"}`))
+	tag, msg, ok := journalEntry([]byte(`{"SYSLOG_IDENTIFIER":"sshd","MESSAGE":"Invalid user a"}`), self{})
 	if !ok || tag != "sshd" || msg != "Invalid user a" {
 		t.Error(tag, msg, ok)
 	}
-	if _, msg, ok = journalEntry([]byte(`{"SYSLOG_IDENTIFIER":"sshd","MESSAGE":[72,105,255]}`)); !ok || msg != "Hi\xff" {
+	if _, msg, ok = journalEntry([]byte(`{"SYSLOG_IDENTIFIER":"sshd","MESSAGE":[72,105,255]}`), self{}); !ok || msg != "Hi\xff" {
 		t.Errorf("message binaire : %q %v", msg, ok)
+	}
+}
+
+// Lire ses propres alertes tournerait en boucle.
+func TestJournalSkipsItself(t *testing.T) {
+	for in, want := range map[string]bool{
+		`{"SYSLOG_IDENTIFIER":"idslite","MESSAGE":"alerte","_PID":"42"}`:                             false,
+		`{"SYSLOG_IDENTIFIER":"0123456789ab","MESSAGE":"alerte","_PID":"7","CONTAINER_ID_FULL":"c"}`: false,
+		`{"SYSLOG_IDENTIFIER":"idslite","MESSAGE":"imitation","_PID":"43"}`:                          true,
+		`{"SYSLOG_IDENTIFIER":"kernel","MESSAGE":"I/O error"}`:                                       true,
+	} {
+		if _, _, ok := journalEntry([]byte(in), self{pid: "42", container: "c"}); ok != want {
+			t.Errorf("%s : %v", in, ok)
+		}
+	}
+	if _, _, ok := journalEntry([]byte(`{"SYSLOG_IDENTIFIER":"kernel","MESSAGE":"a"}`), self{}); !ok {
+		t.Error("une ligne sans processus ni conteneur doit être lue")
 	}
 }

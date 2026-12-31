@@ -4,10 +4,10 @@ package detect
 import (
 	"fmt"
 	"net/netip"
-	"net/url"
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -152,9 +152,11 @@ func matchProbing(e *event.Event) (string, bool) {
 
 var (
 	assets    = regexp.MustCompile(`(?i)\.(?:css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|mp4|webm|m3u8|ts|vtt)$`)
-	sensitive = regexp.MustCompile(`(?i)(?:/\.(?:env|git|svn|hg|aws|ssh|docker|kube|htpasswd|htaccess|vscode|DS_Store|npmrc|bash_history)(?:[./]|$)|/wp-(?:login|config|admin)|/xmlrpc\.php|/(?:phpmyadmin|pma|adminer)|/phpinfo|/server-status$|/id_(?:rsa|ed25519)|/(?:backup|dump|database|db)\.(?:sql|zip|tar|gz|tgz|bak)|/(?:config|settings|credentials|secrets)\.(?:php|json|ya?ml|ini|bak)(?:\.\w+)?$|/actuator/(?:env|heapdump))`)
-	exploit   = regexp.MustCompile(`(?i)(?:\$\{(?:jndi|\$\{|lower:|env:)|(?:\.\.[/\\]){2,}|/etc/(?:passwd|shadow)|/cgi-bin/.*(?:/bin/(?:ba)?sh|cmd=(?:[\w.-]*[^\w.&-]|(?:id|ls|ps|cat|env|whoami|uname|ifconfig|reboot)(?:&|$)))|/phpunit/.*eval-stdin\.php|union(?:\s|\+|/\*.*?\*/)+(?:all\s+)?select\b|(?:;|\||&&|\x60|\$\()\s*(?:wget|curl|nc|bash|sh)\s|php://(?:input|filter)|/boaform/admin/formLogin|allow_url_include|\bcmd\.exe\b|/hnap1|/shell\?cd)`)
-	scanners  = regexp.MustCompile(`(?i)\b(?:sqlmap|nikto|nuclei|masscan|zgrab|gobuster|dirbuster|dirsearch|feroxbuster|ffuf|wfuzz|wpscan|nmap|hydra|acunetix|nessus|openvas|l9explore|l9tcpid)\b`)
+	sensitive = regexp.MustCompile(`(?i)(?:/\.(?:env|git|svn|hg|aws|ssh|docker|kube|htpasswd|htaccess|vscode|DS_Store|npmrc|bash_history)(?:[./]|$)|/wp-config|/phpinfo|/server-status$|/id_(?:rsa|ed25519)|/(?:backup|dump|database|db)\.(?:sql|zip|tar|gz|tgz|bak)|/(?:config|settings|credentials|secrets)\.(?:php|json|ya?ml|ini|bak)(?:\.\w+)?$|/actuator/(?:env|heapdump))`)
+	// adminPages existent peut-être vraiment ici : y travailler n'est pas une attaque.
+	adminPages = regexp.MustCompile(`(?i)(?:/wp-(?:login|admin)|/xmlrpc\.php|/(?:phpmyadmin|pma|adminer))`)
+	exploit    = regexp.MustCompile(`(?i)(?:\$\{(?:jndi|\$\{|lower:|env:)|(?:\.\.[/\\]){2,}|/etc/(?:passwd|shadow)|/cgi-bin/.*(?:/bin/(?:ba)?sh|cmd=(?:[\w.-]*[^\w.&-]|(?:id|ls|ps|cat|env|whoami|uname|ifconfig|reboot)(?:&|$)))|/phpunit/.*eval-stdin\.php|union(?:\s|\+|/\*.*?\*/)+(?:all\s+)?select\b|(?:;|\||&&|\x60|\$\()\s*(?:wget|curl|nc|bash|sh)\s|php://(?:input|filter)|/boaform/admin/formLogin|allow_url_include|\bcmd\.exe\b|/hnap1|/shell\?cd)`)
+	scanners   = regexp.MustCompile(`(?i)\b(?:sqlmap|nikto|nuclei|masscan|zgrab|gobuster|dirbuster|dirsearch|feroxbuster|ffuf|wfuzz|wpscan|nmap|hydra|acunetix|nessus|openvas|l9explore|l9tcpid)\b`)
 )
 
 func matchSensitive(e *event.Event) (string, bool) {
@@ -162,6 +164,9 @@ func matchSensitive(e *event.Event) (string, bool) {
 		return "", false
 	}
 	p := pathOf(e.URI)
+	if e.Status >= 400 && adminPages.MatchString(p) {
+		return p, true
+	}
 	// L'interface d'un NAS QNAP lit le config.json de chacune de ses applications.
 	return p, sensitive.MatchString(p) && !strings.HasPrefix(p, "/cgi-bin/qpkg/")
 }
@@ -170,10 +175,16 @@ func matchExploit(e *event.Event) (string, bool) {
 	if e.Kind != event.HTTP {
 		return "", false
 	}
-	if len(e.URI) > 8192 {
-		e.URI = e.URI[:8192]
+	uri := decode(e.URI)
+	at := exploit.FindStringIndex(uri)
+	if at == nil {
+		return e.URI, exploit.MatchString(e.UserAgent)
 	}
-	return e.URI, exploit.MatchString(decode(e.URI)) || exploit.MatchString(e.UserAgent)
+	if at[1] <= valueLength {
+		return e.URI, true
+	}
+	// Montrer l'attaque, pas le remplissage qui la précède.
+	return event.Clean(uri, 30) + " " + strings.ToValidUTF8(uri[max(0, at[0]-10):], ""), true
 }
 
 func matchScanner(e *event.Event) (string, bool) {
@@ -182,35 +193,52 @@ func matchScanner(e *event.Event) (string, bool) {
 
 func pathOf(uri string) string {
 	p, _, _ := strings.Cut(uri, "?") // la requête peut contenir des jetons : ne pas la recopier
-	if u, err := url.PathUnescape(p); err == nil {
-		return u
-	}
-	return p
+	return unescape(p)
 }
 
 // decode retire deux niveaux d'encodage (%252e%252e%252f).
 func decode(s string) string {
 	for range 2 {
-		u, err := url.QueryUnescape(s)
-		if err != nil || u == s {
-			break
-		}
-		s = u
+		s = unescape(strings.ReplaceAll(s, "+", " "))
 	}
 	return s
+}
+
+// unescape décode les %xx et laisse les séquences invalides telles quelles. Avec
+// net/url, une seule d'entre elles, même hors sujet, empêcherait de lire le reste.
+func unescape(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if c, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				b.WriteByte(byte(c))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 type trackKey struct{ rule, source string }
 
 type hit struct {
-	at    time.Time
-	value string
+	at      time.Time
+	value   string
+	session string
+	implied bool
 }
 
 type track struct {
-	hits  []hit
-	mute  time.Time // pas de nouvelle alerte avant cette date
-	until time.Time // oubli possible après cette date
+	hits   []hit
+	mute   time.Time // pas de nouvelle alerte avant cette date
+	recent time.Time // une connexion réussie avant cette date suit une attaque
+	until  time.Time // oubli possible après cette date
 }
 
 // Engine conserve l'état des règles. Il est sûr en accès concurrent.
@@ -287,7 +315,7 @@ func (e *Engine) Process(ev event.Event) []event.Alert {
 		if !ok {
 			continue
 		}
-		if values := e.hit(r, source, event.Clean(v, valueLength), now); values != nil {
+		if values := e.hit(r, source, &ev, event.Clean(v, valueLength), now); values != nil {
 			out = append(out, r.alert(&ev, now, describe(r, values), e.local(ev.IP)))
 		}
 	}
@@ -352,7 +380,7 @@ func (e *Engine) local(ip netip.Addr) bool {
 
 // hit enregistre une valeur et renvoie celles de la fenêtre si le seuil est
 // atteint.
-func (e *Engine) hit(r *Rule, source, value string, now time.Time) []string {
+func (e *Engine) hit(r *Rule, source string, ev *event.Event, value string, now time.Time) []string {
 	k := trackKey{r.Name, source}
 	t := e.tracks[k]
 	if t == nil {
@@ -365,11 +393,17 @@ func (e *Engine) hit(r *Rule, source, value string, now time.Time) []string {
 	if now.Before(t.mute) {
 		return nil
 	}
+	same := func(h hit) bool { return ev.Session != "" && h.session == ev.Session }
+	if ev.Implied && slices.ContainsFunc(t.hits, same) {
+		return nil
+	}
 	t.hits = slices.DeleteFunc(t.hits, func(h hit) bool {
-		return now.Sub(h.at) > r.Window || (r.Distinct && h.value == value)
+		return now.Sub(h.at) > r.Window || (r.Distinct && h.value == value) || (h.implied && same(h))
 	})
-	t.hits = append(t.hits, hit{now, value})
-	t.until = now.Add(r.Window)
+	t.hits = append(t.hits, hit{now, value, ev.Session, ev.Implied})
+	if t.until = now.Add(r.Window); t.until.Before(t.recent) {
+		t.until = t.recent
+	}
 	if len(t.hits) < r.Threshold {
 		return nil
 	}
@@ -377,7 +411,12 @@ func (e *Engine) hit(r *Rule, source, value string, now time.Time) []string {
 	for i, h := range t.hits {
 		values[i] = h.value
 	}
-	t.hits, t.mute, t.until = nil, now.Add(cooldown), now.Add(cooldown)
+	t.hits, t.mute = nil, now.Add(cooldown)
+	t.recent, t.until = t.mute, t.mute
+	// Un blocage plus court doit pouvoir être renouvelé dès qu'il expire.
+	if r.Ban > 0 && r.Ban < cooldown && !ev.NoBan && !e.local(ev.IP) {
+		t.mute = now.Add(r.Ban)
+	}
 	return values
 }
 
@@ -405,7 +444,7 @@ func (e *Engine) success(ev event.Event, source string, now time.Time) []event.A
 		if ev.App {
 			rule = "app-bruteforce"
 		}
-		if t := e.tracks[trackKey{rule, source}]; t != nil && now.Before(t.mute) {
+		if t := e.tracks[trackKey{rule, source}]; t != nil && now.Before(t.recent) {
 			out = append(out, r.alert(&ev, now, detail, e.local(ev.IP)))
 		}
 	}

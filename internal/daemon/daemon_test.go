@@ -12,12 +12,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/loorisr/idslite/internal/ban"
 	"github.com/loorisr/idslite/internal/config"
+	"github.com/loorisr/idslite/internal/detect"
+	"github.com/loorisr/idslite/internal/event"
+	"github.com/loorisr/idslite/internal/store"
+	"github.com/loorisr/idslite/internal/watch"
 )
 
 func freePort(t *testing.T) string {
@@ -179,5 +184,62 @@ func TestForgetSenders(t *testing.T) {
 	forgetSenders(s, []netip.Prefix{netip.MustParsePrefix("192.168.8.1/32"), netip.MustParsePrefix("10.0.0.0/24")})
 	if _, removed := s["192.168.8.11"]; removed || len(s) != 2 {
 		t.Error(s)
+	}
+}
+
+// TestKeywordSources cherche des mots-clés dans un fichier et dans journald.
+func TestKeywordSources(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+sources:
+  journal: true
+  journal_keywords:
+    - { name: kernel, keywords: [I/O error] }
+    - { name: "*", keywords: [segfault], ignore: [essai] }
+  files:
+    - { path: /var/log/borg.log, keywords: [backup failed] }
+    - { path: /var/log/access.log, format: caddy, keywords: [/secret] }
+    - { path: /var/log/syslog, format: syslog, keywords: [panic] }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Daemon{cfg: cfg, host: "vm", store: st, notifier: cfg.Notifier(), stats: map[string]*sourceStat{}, engine: detect.New(cfg.DetectRules(), nil)}
+	var got []string
+	k := &watch.Keywords{Raise: func(a event.Alert) { got = append(got, a.Detail) }}
+	expect := func(want ...string) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Errorf("%q, attendu %q", got, want)
+		}
+		got = nil
+	}
+	d.journalLine(k, "kernel", "sda: I/O error, segfault")
+	expect("journald, kernel : « I/O error »\nsda: I/O error, segfault", "journald, kernel : « segfault »\nsda: I/O error, segfault")
+	d.journalLine(k, "borg", "I/O error")
+	d.journalLine(k, "php", "segfault d'essai")
+	expect()
+	const self = "0123456789abcdef"
+	files := cfg.Sources.Files
+	d.fileLine(k, &files[0], self, []byte("Backup FAILED\r"))
+	expect("/var/log/borg.log : « backup failed »\nBackup FAILED")
+	d.fileLine(k, &files[1], self, []byte(`{"request":{"client_ip":"192.168.8.9","uri":"/secret"},"status":200}`))
+	expect("/var/log/access.log : « /secret »\n" + `{"request":{"client_ip":"192.168.8.9","uri":"/secret"},"status":200}`)
+	d.fileLine(k, &files[2], self, []byte("Dec 26 13:00:00 vm idslite[9]: WARN alerte panic"))
+	d.fileLine(k, &files[2], self, []byte("Dec 26 13:00:00 vm 0123456789ab[9]: WARN alerte panic"))
+	expect() // le log d'IDSLite, recopié par rsyslog
+	d.fileLine(k, &files[2], self, []byte("Dec 26 13:00:00 vm app[9]: panic"))
+	expect("/var/log/syslog : « panic »\nDec 26 13:00:00 vm app[9]: panic")
+
+	// Un fichier lu pour ses mots-clés n'est pas un log de connexions.
+	for range 20 {
+		line := []byte("Dec 26 13:00:00 vm sshd[9]: Failed password for root from 203.0.113.9 port 1 ssh2")
+		d.fileLine(k, &files[0], self, line)
+	}
+	if list, _ := st.Alerts(10); len(list) != 0 {
+		t.Errorf("%+v", list)
 	}
 }
