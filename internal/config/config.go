@@ -25,6 +25,7 @@ import (
 	"github.com/loorisr/idslite/internal/notify"
 	"github.com/loorisr/idslite/internal/parse"
 	"github.com/loorisr/idslite/internal/watch"
+	"github.com/loorisr/idslite/internal/web"
 )
 
 type Config struct {
@@ -70,9 +71,11 @@ type Config struct {
 	} `yaml:"blocking"`
 
 	Web struct {
-		Enabled  bool   `yaml:"enabled"`
-		Listen   string `yaml:"listen"`
-		Password string `yaml:"password"`
+		Enabled       bool      `yaml:"enabled"`
+		Listen        string    `yaml:"listen"`
+		Password      string    `yaml:"password"`
+		PasswordLogin bool      `yaml:"password_login"`
+		OIDC          *web.OIDC `yaml:"oidc"`
 	} `yaml:"web"`
 
 	Watch struct {
@@ -306,6 +309,7 @@ func defaults() *Config {
 	c.Sources.Syslog.SilenceAfter = 24 * time.Hour
 	c.Blocking.Listen = "127.0.0.1:9911"
 	c.Web.Listen = "127.0.0.1:9912"
+	c.Web.PasswordLogin = true
 	c.Watch.Docker.Socket = "/var/run/docker.sock"
 	c.Watch.Devices.Learning = 72 * time.Hour
 	c.Watch.System.Disks = []string{"/"}
@@ -388,8 +392,16 @@ func (c *Config) validate() error {
 	}
 
 	if c.Web.Enabled {
-		if len(c.Web.Password) < 12 {
+		if c.Web.PasswordLogin && len(c.Web.Password) < 12 {
 			fail("web.password doit avoir au moins 12 caractères")
+		}
+		if !c.Web.PasswordLogin && c.Web.OIDC == nil {
+			fail("web : aucune connexion possible, password_login: false demande oidc")
+		}
+		if c.Web.OIDC != nil {
+			if err := c.Web.OIDC.Validate(); err != nil {
+				fail("web.oidc : %w", err)
+			}
 		}
 		if ap, err := netip.ParseAddrPort(c.Web.Listen); !strings.HasPrefix(c.Web.Listen, "unix:/") && (err != nil || !ap.Addr().IsLoopback()) {
 			fail("web.listen : 127.0.0.1:port ou unix:/chemin attendu, l'accès depuis le réseau passe par Caddy")

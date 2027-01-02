@@ -8,7 +8,7 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
-	"html"
+	"html/template"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -31,6 +31,8 @@ const (
 //go:embed assets
 var assets embed.FS
 
+var loginTemplate = template.Must(template.ParseFS(assets, "assets/login.html"))
+
 // State est l'état du démon.
 type State struct {
 	Host         string          `json:"host"`
@@ -45,7 +47,8 @@ type State struct {
 
 // Server relie l'interface au démon.
 type Server struct {
-	Password string
+	Password string                           // vide : connexion par mot de passe désactivée
+	OIDC     *OIDC                            // nil : pas de connexion OIDC
 	Allowed  func(netip.Addr) bool            // réseau local ou adresse de confiance
 	Login    func(ip netip.Addr, ok bool)     // chaque tentative de connexion
 	State    func() State                     //
@@ -54,6 +57,7 @@ type Server struct {
 	Blocked  func(netip.Addr) bool            //
 	Unban    func(netip.Addr) (string, error) // renvoie le message à afficher
 
+	oidc     *oidcLogin
 	mu       sync.Mutex
 	sessions map[string]time.Time
 	failures []time.Time
@@ -74,7 +78,14 @@ func (s *Server) Handler() http.Handler {
 		asset(w, "index.html", "text/html")
 	})
 	mux.HandleFunc("GET /login", func(w http.ResponseWriter, _ *http.Request) { s.loginPage(w, http.StatusOK, "") })
-	mux.HandleFunc("POST /login", s.login)
+	if s.Password != "" {
+		mux.HandleFunc("POST /login", s.login)
+	}
+	if s.OIDC != nil {
+		s.oidc = newOIDCLogin(s.OIDC)
+		mux.HandleFunc("GET /oidc/login", s.oidcBegin)
+		mux.HandleFunc("GET /oidc/callback", s.oidcCallback)
+	}
 	mux.HandleFunc("POST /logout", s.logout)
 	private := func(pattern string, fn http.HandlerFunc) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -157,14 +168,18 @@ func reply(w http.ResponseWriter, v any) {
 }
 
 func (s *Server) loginPage(w http.ResponseWriter, status int, message string) {
-	b, err := assets.ReadFile("assets/login.html")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	data := struct {
+		Message, OIDC string
+		Password      bool
+	}{Message: message, Password: s.Password != ""}
+	if s.OIDC != nil {
+		data.OIDC = s.OIDC.Name
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	w.Write([]byte(strings.Replace(string(b), "{{message}}", html.EscapeString(message), 1)))
+	if err := loginTemplate.Execute(w, data); err != nil {
+		slog.Debug("interface web", "err", err)
+	}
 }
 
 // attempt compte la tentative avant de vérifier le mot de passe : des requêtes
@@ -195,9 +210,17 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		s.loginPage(w, http.StatusUnauthorized, "Mot de passe incorrect.")
 		return
 	}
-	token := rand.Text()
 	s.mu.Lock()
 	s.failures = nil
+	s.mu.Unlock()
+	s.newSession(w, r)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// newSession ouvre une session pour un visiteur déjà vérifié.
+func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
+	token := rand.Text()
+	s.mu.Lock()
 	s.sessions[token] = time.Now().Add(sessionTime)
 	for len(s.sessions) > maxSessions {
 		oldest := token
@@ -210,7 +233,6 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	s.setCookie(w, r, token, int(sessionTime.Seconds()))
-	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {

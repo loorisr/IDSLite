@@ -514,6 +514,49 @@ open a tunnel with `ssh -L 9912:127.0.0.1:9912 USER@PI_ADDRESS`, then go to
 - After 10 wrong passwords in a minute, logins are refused for a minute. A session
   lasts 7 days and ends when IDSLite restarts.
 
+### Single sign-on (OIDC)
+
+The web interface can sign you in through an OpenID Connect provider such as
+Authelia, in addition to the password or instead of it:
+
+```yaml
+web:
+  enabled: true
+  listen: unix:/run/idslite-check/web.sock
+  password_login: false # OIDC only
+  oidc:
+    name: Authelia # shown on the button
+    issuer: https://auth.example.com
+    client_id: idslite
+    client_secret: "the secret, not its hash"
+    redirect_url: https://ids.example.com/oidc/callback
+    allowed_users: [alice] # preferred_username
+    allowed_groups: [admins]
+```
+
+At least one of `allowed_users` and `allowed_groups` is required; matching either
+one is enough. `password` can stay in place while `password_login` is `false`, so
+that you can switch it back on if the provider is down. While it is on, the
+password bypasses any second factor required by the provider.
+
+Matching client for Authelia:
+
+```yaml
+- client_id: idslite
+  client_name: IDSLite
+  client_secret: '$pbkdf2-sha512$...' # authelia crypto hash generate pbkdf2 --variant sha512
+  authorization_policy: two_factor
+  require_pkce: true
+  pkce_challenge_method: S256
+  redirect_uris:
+    - https://ids.example.com/oidc/callback
+  scopes: [openid, profile, groups]
+  token_endpoint_auth_method: client_secret_basic
+```
+
+Signing out of IDSLite does not sign you out of the provider. Access removed at the
+provider takes effect when the IDSLite session ends.
+
 ## Health
 
 - `docker ps` shows `healthy` or `unhealthy`. `docker exec idslite /idslite health`

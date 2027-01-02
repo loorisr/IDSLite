@@ -605,8 +605,13 @@ func (d *Daemon) unban(ip netip.Addr) (string, error) {
 }
 
 func (d *Daemon) web() *web.Server {
+	password := ""
+	if d.cfg.Web.PasswordLogin {
+		password = d.cfg.Web.Password
+	}
 	return &web.Server{
-		Password: d.cfg.Web.Password,
+		Password: password,
+		OIDC:     d.cfg.Web.OIDC,
 		Allowed:  d.bans.Protected,
 		Each:     d.store.Each,
 		Bans:     d.bans.All,

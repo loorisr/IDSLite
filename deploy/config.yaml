@@ -57,6 +57,14 @@ web:
   enabled: false
   listen: unix:/run/idslite-check/web.sock # or 127.0.0.1:9912 if Caddy is not in Docker
   password: "" # at least 12 characters
+  password_login: true # false: only allow OIDC
+  # oidc: # single sign-on, for example with Authelia, see the README
+  #   name: Authelia
+  #   issuer: https://auth.example.com
+  #   client_id: idslite
+  #   client_secret: "..."
+  #   redirect_url: https://ids.example.com/oidc/callback
+  #   allowed_users: [alice]
 
 watch:
   ports: { enabled: true, ignore: [] } # TCP and UDP; ignore: port numbers

@@ -9,15 +9,18 @@
 </head>
 <body class="login">
 <main>
-<form method="post" action="/login">
+<div class="card">
 <img src="/icon.svg" alt="" width="56" height="56">
 <h1>IDSLite</h1>
+{{with .OIDC}}<a class="button primary" href="/oidc/login">Se connecter avec {{.}}</a>{{end}}
+{{if .Password}}<form method="post" action="/login">
 <input type="text" name="username" value="idslite" autocomplete="username" hidden>
 <label for="password">Mot de passe</label>
-<input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
-<p class="error" role="alert">{{message}}</p>
-<button class="primary">Se connecter</button>
-</form>
+<input id="password" name="password" type="password" autocomplete="current-password" required{{if not .OIDC}} autofocus{{end}}>
+<button{{if not .OIDC}} class="primary"{{end}}>Se connecter</button>
+</form>{{end}}
+<p class="error" role="alert">{{.Message}}</p>
+</div>
 </main>
 </body>
 </html>

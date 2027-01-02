@@ -82,7 +82,7 @@ func command(path string, args []string) error {
 		}
 		return daemon.Run(ctx, cfg)
 	case "check-config":
-		if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 && (len(cfg.Notifier().Targets) > 0 || cfg.Web.Password != "" || cfg.Forward.Key != "") {
+		if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 && (len(cfg.Notifier().Targets) > 0 || cfg.Web.Password != "" || cfg.Web.OIDC != nil || cfg.Forward.Key != "") {
 			fmt.Println("Attention : ce fichier contient des secrets, le protéger avec chmod 600.")
 		}
 		if cfg.Forward.To != "" && len(cfg.Notifier().Targets) == 0 {
